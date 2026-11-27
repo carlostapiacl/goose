@@ -14,9 +14,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::agents::tool_execution::ToolCallNotificationEmitter;
+use crate::sandbox::{self, Confinement, Launcher, Plan};
 use crate::subprocess::SubprocessExt;
 
-use super::sandbox::{self, Launcher, Plan};
 pub use super::shell_output_streaming::{
     parse_shell_output_notification, ShellOutputNotificationChunk, ShellOutputNotificationParams,
     ShellOutputStream, DEVELOPER_SHELL_OUTPUT_NOTIFICATION_METHOD,
@@ -270,14 +270,20 @@ impl ShellTool {
             );
         }
 
-        let launcher = match shell_plan(working_dir).await {
+        let plan = tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => {
+                return Self::error_result("Cancelled before the command started.", None)
+            }
+            plan = shell_plan(working_dir) => plan,
+        };
+        let launcher = match plan {
             Plan::Unconfined => None,
             Plan::Refuse(confinement) => {
-                return Self::error_result(&sandbox::refusal_message(&confinement), None)
+                return Self::error_result(&confinement.refusal_message(), None)
             }
-            Plan::Confined(launcher) => Some(launcher),
+            Plan::Confined(launcher, _) => Some(launcher),
         };
-        let sandboxed = launcher.is_some();
 
         let execution = match run_command(
             &params.command,
@@ -329,7 +335,7 @@ impl ShellTool {
             timed_out: execution.timed_out,
             output_truncated: execution.output_truncated,
             output_collection_error: execution.output_collection_error.clone(),
-            sandboxed,
+            sandboxed: launcher.is_some() && execution.started,
         };
         let structured_content = serde_json::to_value(&shell_output).ok();
         let render_result = match render_output(&interleaved, &format!("output-{slot}"), output_dir)
@@ -419,6 +425,7 @@ struct ExecutionOutput {
     timed_out: bool,
     output_truncated: bool,
     output_collection_error: Option<String>,
+    started: bool,
 }
 
 fn resolve_shell_timeout(timeout_secs: Option<u64>) -> u64 {
@@ -459,44 +466,30 @@ fn probe_invocation() -> Vec<std::ffi::OsString> {
     invocation.into_iter().map(Into::into).collect()
 }
 
+const SHELL_COVERS: [&str; 1] = ["shell"];
+
 async fn shell_plan(working_dir: Option<&std::path::Path>) -> Plan {
     #[cfg(not(windows))]
-    if is_flatpak() {
-        return match sandbox::configured() {
-            Ok(None) => Plan::Unconfined,
-            Ok(Some(_)) | Err(_) => Plan::Refuse(sandbox::Confinement {
-                mode: "external",
-                active: false,
-                engine: None,
-                covers: Vec::new(),
-                reason: Some("not supported inside Flatpak yet".to_string()),
-            }),
-        };
+    if is_flatpak() && sandbox::requested() {
+        return Plan::Refuse(Confinement::refused("not supported inside Flatpak yet"));
     }
-    sandbox::plan(&probe_invocation(), &shell_working_dir(working_dir)).await
+    sandbox::plan(
+        &probe_invocation(),
+        &shell_working_dir(working_dir),
+        &SHELL_COVERS,
+    )
+    .await
 }
 
 /// Confinement for shell commands run from `working_dir`, for status output (CLI, ACP).
-pub async fn shell_confinement(working_dir: Option<&std::path::Path>) -> sandbox::Confinement {
-    match shell_plan(working_dir).await {
-        Plan::Refuse(confinement) => confinement,
-        Plan::Unconfined | Plan::Confined(_) => {
-            sandbox::status(&probe_invocation(), &shell_working_dir(working_dir)).await
-        }
-    }
+pub async fn shell_confinement(working_dir: Option<&std::path::Path>) -> Confinement {
+    shell_plan(working_dir).await.confinement()
 }
 
 fn new_shell_command(shell: &str, launcher: Option<&Launcher>) -> tokio::process::Command {
     match launcher {
         None => tokio::process::Command::new(shell),
-        Some(launcher) => {
-            let mut command = tokio::process::Command::new(&launcher.argv[0]);
-            command
-                .args(&launcher.argv[1..])
-                .envs(launcher.env.iter().cloned())
-                .arg(shell);
-            command
-        }
+        Some(launcher) => launcher.command(shell),
     }
 }
 
@@ -518,6 +511,7 @@ async fn run_command(
         timed_out,
         output_truncated: false,
         output_collection_error: None,
+        started: false,
     };
 
     let mut command = tokio::select! {
@@ -610,6 +604,7 @@ async fn run_command(
         timed_out,
         output_truncated,
         output_collection_error,
+        started: true,
     })
 }
 

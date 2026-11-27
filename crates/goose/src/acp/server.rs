@@ -11,6 +11,7 @@ use crate::acp::{PermissionDecision, ACP_CURRENT_MODEL};
 use crate::agents::extension::{Envs, PLATFORM_EXTENSIONS};
 use crate::agents::extension_config::hold_client_secret;
 use crate::agents::extension_manager::client_context;
+use crate::agents::platform_extensions::developer::shell::shell_confinement;
 use crate::agents::state_machine::{
     has_unapplied_tool_confirmation_response, pending_tool_confirmations,
 };
@@ -1114,6 +1115,13 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         session: &Session,
     ) -> Result<Vec<ExtensionLoadResult>, agent_client_protocol::Error> {
+        // Before anything starts: extensions and hooks must not run if the sandbox is refused.
+        let confinement = shell_confinement(Some(&session.working_dir)).await;
+        if confinement.is_refused() {
+            return Err(
+                agent_client_protocol::Error::internal_error().data(confinement.refusal_message())
+            );
+        }
         self.attach_session(cx, &session.id).await;
         if session.provider_name.is_some() {
             if let Err(error) = self.services.restore_provider_from_session(session).await {

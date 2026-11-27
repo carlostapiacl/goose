@@ -1507,7 +1507,7 @@ pub fn display_session_info(
     provider: &str,
     model: &str,
     session_id: &Option<String>,
-    confinement: &goose::agents::platform_extensions::developer::sandbox::Confinement,
+    confinement: &goose::sandbox::Confinement,
 ) {
     set_terminal_title();
 
@@ -1554,16 +1554,16 @@ pub fn display_session_info(
             style(format!("  {}", cwd_display)).dim(),
         );
     }
-    let sandbox = match (&confinement.engine, confinement.active) {
-        (Some(engine), true) => format!("sandbox: shell ({engine})"),
-        (None, true) => "sandbox: shell".to_string(),
-        _ => "sandbox: off".to_string(),
+    let sandbox = match (confinement.active, &confinement.engine) {
+        (false, _) => String::new(),
+        (true, Some(engine)) => format!(" · sandbox: shell ({engine})"),
+        (true, None) => " · sandbox: shell".to_string(),
     };
     println!(
-        "  {}  {} {}",
+        "  {}  {}{}",
         style("   L L").white(),
         style("   goose is ready").white(),
-        style(format!("· {sandbox}")).dim()
+        style(sandbox).dim()
     );
 }
 

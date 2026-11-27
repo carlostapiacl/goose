@@ -493,6 +493,11 @@ impl Config {
         self.config_paths.iter().any(|p| p.exists())
     }
 
+    /// Every file this config reads, lowest precedence first.
+    pub fn config_paths(&self) -> &[PathBuf] {
+        &self.config_paths
+    }
+
     pub fn clear(&self) -> Result<(), ConfigError> {
         Ok(std::fs::remove_file(self.write_path())?)
     }

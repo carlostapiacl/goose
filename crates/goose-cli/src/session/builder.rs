@@ -5,7 +5,6 @@ use super::{
     derive_extension_name_from_command, session_provider, split_extension_name_prefix, CliSession,
 };
 use console::style;
-use goose::agents::platform_extensions::developer::sandbox;
 use goose::agents::platform_extensions::developer::shell::shell_confinement;
 use goose::agents::{Container, ExtensionError, StateMachineServices, StateMachineServicesConfig};
 use goose::config::extensions::name_to_key;
@@ -853,6 +852,14 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
         eprintln!("{}", style(format!("Warning: {}", warning)).yellow());
     }
 
+    // Refuses in interactive sessions too: an explicit unsandboxed run is a separate
+    // decision in #12805. Checked before extensions start.
+    let confinement = shell_confinement(None).await;
+    if confinement.is_refused() {
+        output::render_error(&confinement.refusal_message());
+        process::exit(1);
+    }
+
     // Extensions are loaded after session creation because we may change
     // directory when resuming.
     let agent_ptr = services;
@@ -882,14 +889,6 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
             output::render_error(&format!("Failed to configure session prompts: {}", e));
             process::exit(1);
         });
-
-    // Refuses in interactive sessions too: an explicit unsandboxed run is a separate
-    // decision in #12805.
-    let confinement = shell_confinement(None).await;
-    if confinement.mode != "off" && !confinement.active {
-        output::render_error(&sandbox::refusal_message(&confinement));
-        process::exit(1);
-    }
 
     let session = CliSession::new(
         agent_ptr,

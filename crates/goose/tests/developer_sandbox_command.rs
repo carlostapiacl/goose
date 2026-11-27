@@ -3,6 +3,7 @@
 use goose::agents::platform_extensions::developer::shell::{
     shell_confinement, ShellOutput, ShellParams, ShellTool,
 };
+use goose::sandbox::SandboxMode;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
@@ -20,7 +21,7 @@ async fn sandbox_command_contract() {
     let out = run(&work, "echo plain").await;
     assert!(!out.sandboxed);
     assert_eq!(out.stdout.trim(), "plain");
-    assert_eq!(shell_confinement(Some(&work)).await.mode, "off");
+    assert_eq!(shell_confinement(Some(&work)).await.mode, SandboxMode::Off);
 
     let launcher = script(
         &work,
@@ -60,6 +61,12 @@ exec "$@""#,
     assert!(out.stderr.contains("kernel too old"), "{out:?}");
     assert!(!marker.exists(), "command ran after a failed probe");
 
+    // A refusal is not cached: fixing the launcher works without restarting goose.
+    script(&work, "broken-sandbox", "exec \"$@\"");
+    let out = run(&work, "echo fixed").await;
+    assert!(out.sandboxed, "{out:?}");
+    assert_eq!(out.stdout.trim(), "fixed");
+
     std::env::set_var("GOOSE_SANDBOX_COMMAND", "my-sandbox --");
     let out = run(&work, &format!("touch {}", marker.display())).await;
     assert!(out.stderr.contains("must be a list"), "{out:?}");
@@ -82,7 +89,7 @@ exec "$@""#,
     set("GOOSE_SANDBOX_COMMAND", &[&pass]);
     set("GOOSE_SANDBOX_STATUS_COMMAND", &[&inactive]);
     let out = run(&work, &format!("touch {}", marker.display())).await;
-    assert!(out.stderr.contains("active: false"), "{out:?}");
+    assert!(out.stderr.contains("did not report"), "{out:?}");
     assert!(!marker.exists());
 
     let named = script(
