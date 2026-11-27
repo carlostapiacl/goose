@@ -27,12 +27,14 @@ pub use builder::{
 use console::Color;
 
 use goose::agents::platform_extensions::developer::shell::{
-    parse_shell_output_notification, ShellOutputNotificationParams, ShellOutputStream,
+    parse_shell_output_notification, shell_confinement, ShellOutputNotificationParams,
+    ShellOutputStream,
 };
 use goose::agents::AgentEvent;
 use goose::agents::SUBAGENT_TOOL_REQUEST_TYPE;
 use goose::permission::Permission;
 use goose::providers::base::{Provider, ProviderUsage};
+use goose::sandbox::Confinement;
 use goose::utils::safe_truncate;
 
 use anyhow::Result;
@@ -125,13 +127,13 @@ pub(crate) fn derive_extension_name_from_command(cmd: &str, args: &[String]) -> 
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Debug)]
 struct JsonOutput {
     messages: Vec<Message>,
     metadata: JsonMetadata,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Debug)]
 struct JsonMetadata {
     total_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,6 +147,7 @@ struct JsonMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     cost_usd: Option<f64>,
     status: String,
+    confinement: Confinement,
 }
 
 #[derive(Serialize, Debug)]
@@ -173,6 +176,7 @@ enum StreamEvent {
         cache_write_input_tokens: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
+        confinement: Confinement,
     },
 }
 
@@ -1617,6 +1621,7 @@ impl CliSession {
         }
 
         if is_json_mode {
+            let confinement = shell_confinement(None).await;
             let status = if terminal_error.is_some() {
                 "error"
             } else {
@@ -1636,6 +1641,7 @@ impl CliSession {
                     cache_write_input_tokens: totals.accumulated_usage.cache_write_input_tokens,
                     cost_usd: totals.accumulated_cost,
                     status: status.to_string(),
+                    confinement,
                 },
                 Err(_) => JsonMetadata {
                     total_tokens: None,
@@ -1645,6 +1651,7 @@ impl CliSession {
                     cache_write_input_tokens: None,
                     cost_usd: None,
                     status: status.to_string(),
+                    confinement,
                 },
             };
             let json_output = JsonOutput {
@@ -1677,6 +1684,7 @@ impl CliSession {
                 ),
                 None => (None, None, None, None, None, None),
             };
+            let confinement = shell_confinement(None).await;
             emit_stream_event(&StreamEvent::Complete {
                 total_tokens,
                 input_tokens,
@@ -1684,6 +1692,7 @@ impl CliSession {
                 cache_read_input_tokens,
                 cache_write_input_tokens,
                 cost_usd,
+                confinement,
             });
         } else if !is_stream_json_mode {
             println!();

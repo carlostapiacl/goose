@@ -247,11 +247,11 @@ impl AcpConnection {
             response = response.config_options(co);
         }
         let confinement = shell_confinement(Some(&session.working_dir)).await;
-        let mut meta = super::session_response_meta(session, extension_results);
-        if let Ok(value) = serde_json::to_value(&confinement) {
-            meta.insert("confinement".to_string(), value);
-        }
-        response = response.meta(meta);
+        response = response.meta(super::session_response_meta(
+            session,
+            extension_results,
+            &confinement,
+        ));
         Ok(response)
     }
 }

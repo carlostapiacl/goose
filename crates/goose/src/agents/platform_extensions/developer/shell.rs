@@ -270,10 +270,16 @@ impl ShellTool {
             );
         }
 
+        // One deadline covers the sandbox probe and the command, so a slow launcher cannot
+        // stretch the timeout the caller asked for.
+        let deadline = shell_deadline(params.timeout_secs);
         let plan = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => {
                 return Self::error_result("Cancelled before the command started.", None)
+            }
+            _ = sleep_until_deadline(deadline) => {
+                return Self::error_result("Timed out while checking the sandbox.", None)
             }
             plan = shell_plan(working_dir) => plan,
         };
@@ -287,7 +293,7 @@ impl ShellTool {
 
         let execution = match run_command(
             &params.command,
-            params.timeout_secs,
+            deadline,
             working_dir,
             session_id,
             launcher.as_ref(),
@@ -428,6 +434,12 @@ struct ExecutionOutput {
     started: bool,
 }
 
+fn shell_deadline(timeout_secs: Option<u64>) -> Option<tokio::time::Instant> {
+    Some(resolve_shell_timeout(timeout_secs))
+        .filter(|secs| *secs > 0)
+        .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs))
+}
+
 fn resolve_shell_timeout(timeout_secs: Option<u64>) -> u64 {
     timeout_secs.unwrap_or_else(|| {
         crate::config::Config::global()
@@ -495,16 +507,13 @@ fn new_shell_command(shell: &str, launcher: Option<&Launcher>) -> tokio::process
 
 async fn run_command(
     command_line: &str,
-    timeout_secs: Option<u64>,
+    deadline: Option<tokio::time::Instant>,
     working_dir: Option<&std::path::Path>,
     session_id: Option<&str>,
     launcher: Option<&Launcher>,
     notification_emitter: Option<ToolCallNotificationEmitter>,
     cancellation_token: CancellationToken,
 ) -> Result<ExecutionOutput, String> {
-    let deadline = Some(resolve_shell_timeout(timeout_secs))
-        .filter(|secs| *secs > 0)
-        .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
     let not_started = |timed_out| ExecutionOutput {
         lines: Vec::new(),
         exit_code: None,

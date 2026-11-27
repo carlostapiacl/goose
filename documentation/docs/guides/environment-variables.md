@@ -368,8 +368,11 @@ What goose guarantees:
 
 - Before the first command in a working directory, goose runs the launcher with `<shell> -c "exit 0"`. If that fails, or the status command reports `"active": false`, no shell command runs and the session does not start. goose never falls back to running a command outside the sandbox. A working launcher is remembered; a failing one is checked again on the next command, so fixing it does not need a restart.
 - A value that is set but unusable (a plain string, an empty list, a config file that cannot be read) is treated the same way.
+- Both programs must be an absolute path or a name on `PATH`. goose resolves them through its search paths, never relative to the working directory, so a repository cannot choose the launcher.
+- The probe time counts against the command's timeout.
 - The launcher receives `GOOSE_SANDBOX_CWD` and `GOOSE_SANDBOX_READONLY` in its environment. `GOOSE_SANDBOX_READONLY` is a path list (`:` on Unix, `;` on Windows) of the places goose or git later load code or config from outside the sandbox: the goose config directory, `~/.agents/plugins`, `~/.agents/agents`, and in the working directory `.agents`, `.goose`, `.config/goose`, `.git/hooks` and `.git/config`. A launcher should keep them read-only, or refuse.
-- Each shell result carries `"sandboxed": true|false`. The session banner shows `sandbox: shell (<engine>)` when the sandbox is on, `goose info` shows its state, and ACP `session/new` returns a `confinement` object in its metadata.
+- The launcher must apply its confinement before it starts the command, and exit non-zero without running it when it can't. goose relies on that: `"sandboxed": true` on a shell result means the command was started through the launcher, and a working probe is trusted for the rest of the process.
+- Each shell result carries `"sandboxed": true|false`. The session banner shows `sandbox: shell (<engine>)` when the sandbox is on, `goose info` shows its state, and the same `confinement` object is in the ACP `session/new`, `session/load` and `session/fork` metadata and in the final metadata of `goose run --output-format json` and `stream-json`.
 
 Only the Developer extension's shell tool and the processes it starts are covered. MCP servers, hooks and the built-in file tools run outside the launcher. Inside Flatpak the setting is refused for now. On Windows with `cmd`, the launcher receives the command line unquoted, as `cmd /C` does, and must pass it on unchanged.
 

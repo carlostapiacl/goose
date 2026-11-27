@@ -77,8 +77,15 @@ exec "$@""#,
         &[&work.join("missing").display().to_string()],
     );
     let out = run(&work, &format!("touch {}", marker.display())).await;
-    assert!(out.stderr.contains("could not start"), "{out:?}");
+    assert!(out.stderr.contains("cannot find"), "{out:?}");
     assert!(!marker.exists());
+
+    std::fs::create_dir_all(work.join("bin")).unwrap();
+    script(&work.join("bin"), "repo-sandbox", "exec \"$@\"");
+    set("GOOSE_SANDBOX_COMMAND", &["bin/repo-sandbox"]);
+    let out = run(&work, &format!("touch {}", marker.display())).await;
+    assert!(out.stderr.contains("absolute path"), "{out:?}");
+    assert!(!marker.exists(), "the workspace chose the launcher");
 
     let pass = script(&work, "pass-sandbox", "exec \"$@\"");
     let inactive = script(
@@ -109,8 +116,8 @@ exec "$@""#,
     unset();
 }
 
-/// The real launcher, when installed: writes in the workspace work, writes outside and to
-/// code goose or git runs later do not.
+/// The real launcher, when installed: writes in the workspace work; writes outside it, from
+/// any descendant, writes to code goose or git runs later, and network connections do not.
 async fn tartaros_case(tartaros: &Path, work: &Path) {
     let project = work.join("project");
     std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
@@ -134,6 +141,30 @@ async fn tartaros_case(tartaros: &Path, work: &Path) {
     let escaped = outside.path().join("escaped");
     run(&project, &format!("echo x > {}", escaped.display())).await;
     assert!(!escaped.exists(), "wrote outside the workspace");
+
+    let from_child = outside.path().join("from-child");
+    run(
+        &project,
+        &format!("sh -c 'sh -c \"echo x > {}\"'", from_child.display()),
+    )
+    .await;
+    assert!(
+        !from_child.exists(),
+        "a grandchild wrote outside the workspace"
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    run(
+        &project,
+        &format!("curl -s --max-time 5 http://127.0.0.1:{port}/"),
+    )
+    .await;
+    assert!(
+        listener.accept().is_err(),
+        "a confined command opened a network connection"
+    );
 
     run(&project, "echo x > .git/hooks/pre-commit").await;
     assert!(

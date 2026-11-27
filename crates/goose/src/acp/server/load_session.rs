@@ -434,7 +434,8 @@ impl AcpConnection {
             response = response.config_options(co);
         }
 
-        let mut meta = session_response_meta(&session, &extension_results);
+        let confinement = shell_confinement(Some(&session.working_dir)).await;
+        let mut meta = session_response_meta(&session, &extension_results, &confinement);
         if replayed_from > 0 {
             meta.insert(
                 "replaySkipped".to_string(),

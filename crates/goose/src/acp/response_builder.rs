@@ -1,6 +1,7 @@
 use crate::agents::{ExtensionLoadResult, StateMachineServices};
 use crate::config::{Config, GooseMode};
 use crate::providers::inventory::{ProviderInventoryEntry, ProviderInventoryService};
+use crate::sandbox::Confinement;
 use crate::session::session_manager::SessionUsageTotals;
 use crate::session::Session;
 use crate::slash_commands::types::{SlashCommandEntry, SlashCommandSource};
@@ -78,6 +79,7 @@ pub(super) fn session_meta(session: &Session) -> serde_json::Map<String, serde_j
 pub(super) fn session_response_meta(
     session: &Session,
     extension_results: &[ExtensionLoadResult],
+    confinement: &Confinement,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut meta = serde_json::Map::new();
     if let Some(recipe) = &session.recipe {
@@ -92,6 +94,9 @@ pub(super) fn session_response_meta(
     }
     if let Ok(v) = serde_json::to_value(extension_results) {
         meta.insert("extensionResults".to_string(), v);
+    }
+    if let Ok(v) = serde_json::to_value(confinement) {
+        meta.insert("confinement".to_string(), v);
     }
     meta.insert(
         "workingDir".to_string(),

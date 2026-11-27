@@ -853,8 +853,18 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
     }
 
     // Refuses in interactive sessions too: an explicit unsandboxed run is a separate
-    // decision in #12805. Checked before extensions start.
-    let confinement = shell_confinement(None).await;
+    // decision in #12805. Checked before extensions start, in the directory the shell
+    // tool runs in, which is the session's even when a resume stays elsewhere.
+    let working_dir = services
+        .session_manager
+        .get_session(&session_id, false)
+        .await
+        .map(|session| session.working_dir)
+        .unwrap_or_else(|e| {
+            output::render_error(&format!("Failed to read session metadata: {}", e));
+            process::exit(1);
+        });
+    let confinement = shell_confinement(Some(&working_dir)).await;
     if confinement.is_refused() {
         output::render_error(&confinement.refusal_message());
         process::exit(1);
