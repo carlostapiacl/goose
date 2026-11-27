@@ -318,6 +318,8 @@ These variables control security features, credential storage, and anonymous usa
 | `SECURITY_PROMPT_CLASSIFIER_ENDPOINT` | Classification endpoint URL for ML-based prompt injection detection | URL (e.g., "https://api.example.com/classify") | Unset |
 | `SECURITY_PROMPT_CLASSIFIER_TOKEN` | Authentication token for `SECURITY_PROMPT_CLASSIFIER_ENDPOINT` | String | Unset |
 | `GOOSE_TELEMETRY_ENABLED` | Enable or disable [anonymous usage data collection](/docs/guides/usage-data) | true/false | false |
+| `GOOSE_SANDBOX_COMMAND` | Runs every Developer extension shell command through an external sandbox launcher. goose refuses to run shell commands if the launcher cannot start | List of strings: the launcher and its arguments. `{cwd}` is replaced with the command's working directory | Unset (no sandbox) |
+| `GOOSE_SANDBOX_STATUS_COMMAND` | Command that reports the sandbox state as JSON (`active`, `engine`) for the session banner and `goose info` | List of strings, same expansion as `GOOSE_SANDBOX_COMMAND` | Unset |
 
 **Examples**
 
@@ -346,6 +348,30 @@ When the keyring is disabled (or cannot be accessed and goose [falls back to fil
 * macOS/Linux: `~/.config/goose/secrets.yaml`
 * Windows: `%APPDATA%\Block\goose\config\secrets.yaml`
 :::
+
+### Sandboxing shell commands
+
+`GOOSE_SANDBOX_COMMAND` names a launcher, and goose runs each shell command as `<launcher...> <shell> -c "<command>"`. goose does not include a sandbox engine: any launcher that confines the process it starts works (a bubblewrap or `sandbox-exec` script, a container runtime, a dedicated agent sandbox).
+
+```yaml
+# config.yaml
+GOOSE_SANDBOX_COMMAND: ["my-sandbox", "--write", "{cwd}", "--"]
+GOOSE_SANDBOX_STATUS_COMMAND: ["my-sandbox", "status", "--json"]
+```
+
+```bash
+# environment: a JSON array
+export GOOSE_SANDBOX_COMMAND='["my-sandbox", "--write", "{cwd}", "--"]'
+```
+
+What goose guarantees:
+
+- Before the first command in a working directory, goose runs the launcher with `<shell> -c "exit 0"`. If that fails, or the status command reports `"active": false`, no shell command runs and the session does not start. goose never falls back to running a command outside the sandbox.
+- A value that is set but malformed (a plain string, an empty list) is treated the same way.
+- The launcher receives `GOOSE_SANDBOX_CWD` and `GOOSE_SANDBOX_READONLY` in its environment. `GOOSE_SANDBOX_READONLY` is a path list (`:` on Unix, `;` on Windows) of the places goose or git later load code or config from outside the sandbox: the goose config directory, `~/.agents/plugins`, `~/.agents/agents`, and in the working directory `.agents`, `.goose`, `.config/goose`, `.gooseignore`, `.git/hooks` and `.git/config`. A launcher should keep them read-only, or refuse.
+- Each shell result carries `"sandboxed": true|false`. The session banner shows `sandbox: shell (<engine>)` or `sandbox: off`, and `goose info` prints the `confinement` object.
+
+Only the Developer extension's shell tool and the processes it starts are covered. MCP servers, hooks and the built-in file tools run outside the launcher. Inside Flatpak the setting is refused for now.
 
 ## Network Configuration
 

@@ -1,5 +1,6 @@
 mod edit;
 pub mod image;
+pub mod sandbox;
 pub mod shell;
 mod shell_output_streaming;
 mod shell_process;

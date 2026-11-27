@@ -1,5 +1,7 @@
 use crate::acp::custom_requests::GooseExtension;
 use crate::acp::server::{meta_string, meta_tags, validate_absolute_cwd, ResultExt};
+use crate::agents::platform_extensions::developer::sandbox;
+use crate::agents::platform_extensions::developer::shell::shell_confinement;
 use crate::agents::ExtensionLoadResult;
 use crate::config::{Config, GooseMode};
 use crate::model_config::resolve_provider_and_model_config;
@@ -49,6 +51,11 @@ impl AcpConnection {
             args.cwd = host_cwd.clone();
         }
         validate_absolute_cwd(&args.cwd)?;
+        let confinement = shell_confinement(Some(&args.cwd)).await;
+        if confinement.mode != "off" && !confinement.active {
+            return Err(agent_client_protocol::Error::internal_error()
+                .data(sandbox::refusal_message(&confinement)));
+        }
         let config = Config::global();
         let session_type = session_type_from_meta(args.meta.as_ref())?;
         let current_mode: GooseMode = config.get_goose_mode().unwrap_or_default();
@@ -239,7 +246,12 @@ impl AcpConnection {
         if let Some(co) = config_options {
             response = response.config_options(co);
         }
-        response = response.meta(super::session_response_meta(session, extension_results));
+        let confinement = shell_confinement(Some(&session.working_dir)).await;
+        let mut meta = super::session_response_meta(session, extension_results);
+        if let Ok(value) = serde_json::to_value(&confinement) {
+            meta.insert("confinement".to_string(), value);
+        }
+        response = response.meta(meta);
         Ok(response)
     }
 }
