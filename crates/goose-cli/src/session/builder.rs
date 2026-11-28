@@ -5,7 +5,6 @@ use super::{
     derive_extension_name_from_command, session_provider, split_extension_name_prefix, CliSession,
 };
 use console::style;
-use goose::agents::platform_extensions::developer::shell::shell_confinement;
 use goose::agents::{Container, ExtensionError, StateMachineServices, StateMachineServicesConfig};
 use goose::config::extensions::name_to_key;
 use goose::config::resolve_extensions_for_new_session;
@@ -725,6 +724,19 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
         handle_resumed_session_workdir(&services, &session_id, session_config.interactive).await;
     }
 
+    // Refuses in interactive sessions too: an explicit unsandboxed run is a separate
+    // decision in #12805. Checked before the provider and extensions start.
+    let confinement = super::session_confinement(&services, &session_id)
+        .await
+        .unwrap_or_else(|e| {
+            output::render_error(&format!("Failed to read session metadata: {}", e));
+            process::exit(1);
+        });
+    if confinement.is_refused() {
+        output::render_error(&confinement.refusal_message());
+        process::exit(1);
+    }
+
     let extensions_for_provider =
         match collect_extension_configs(&services, &session_config, recipe, &session_id).await {
             Ok(exts) => exts,
@@ -850,24 +862,6 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
 
     for warning in goose::config::get_warnings() {
         eprintln!("{}", style(format!("Warning: {}", warning)).yellow());
-    }
-
-    // Refuses in interactive sessions too: an explicit unsandboxed run is a separate
-    // decision in #12805. Checked before extensions start, in the directory the shell
-    // tool runs in, which is the session's even when a resume stays elsewhere.
-    let working_dir = services
-        .session_manager
-        .get_session(&session_id, false)
-        .await
-        .map(|session| session.working_dir)
-        .unwrap_or_else(|e| {
-            output::render_error(&format!("Failed to read session metadata: {}", e));
-            process::exit(1);
-        });
-    let confinement = shell_confinement(Some(&working_dir)).await;
-    if confinement.is_refused() {
-        output::render_error(&confinement.refusal_message());
-        process::exit(1);
     }
 
     // Extensions are loaded after session creation because we may change

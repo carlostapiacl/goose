@@ -306,6 +306,10 @@ macro_rules! config_value {
     };
 }
 
+fn read_layer(path: &Path) -> Result<Mapping, ConfigError> {
+    parse_yaml_content(&std::fs::read_to_string(path)?)
+}
+
 fn parse_yaml_content(content: &str) -> Result<Mapping, ConfigError> {
     serde_yaml::from_str(content).map_err(|e| e.into())
 }
@@ -498,6 +502,15 @@ impl Config {
         &self.config_paths
     }
 
+    /// Config files that exist but can't be read or parsed, which `load` skips.
+    pub fn unreadable_files(&self) -> Vec<PathBuf> {
+        self.config_paths
+            .iter()
+            .filter(|path| path.exists() && read_layer(path).is_err())
+            .cloned()
+            .collect()
+    }
+
     pub fn clear(&self) -> Result<(), ConfigError> {
         Ok(std::fs::remove_file(self.write_path())?)
     }
@@ -538,10 +551,7 @@ impl Config {
             if !path.exists() {
                 continue;
             }
-            match std::fs::read_to_string(path)
-                .map_err(ConfigError::from)
-                .and_then(|content| parse_yaml_content(&content))
-            {
+            match read_layer(path) {
                 Ok(layer) => {
                     tracing::debug!("Loading config from: {:?}", path);
                     merge_config_values(&mut merged, layer);
@@ -2029,6 +2039,27 @@ mod tests {
         let reloaded = config.all_values()?;
         assert!(reloaded.contains_key("recovery_key"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_files_lists_only_the_files_reads_skip() -> Result<(), ConfigError> {
+        let dir = TempDir::new().unwrap();
+        let [missing, good, bad, binary, secrets] =
+            ["missing", "good", "bad", "binary", "secrets"].map(|name| dir.path().join(name));
+        std::fs::write(&good, "unreadable_files_test_key: value\n")?;
+        std::fs::write(&bad, "invalid: yaml: content: [unclosed")?;
+        std::fs::write(&binary, b"\xff\xfe")?;
+        let config = Config::new_with_config_paths(
+            vec![missing, good, bad.clone(), binary.clone()],
+            &secrets,
+        )?;
+
+        assert_eq!(config.unreadable_files(), vec![bad, binary]);
+        assert_eq!(
+            config.load()?.get("unreadable_files_test_key"),
+            Some(&serde_yaml::Value::from("value"))
+        );
         Ok(())
     }
 

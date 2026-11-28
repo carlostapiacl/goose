@@ -455,42 +455,29 @@ fn shell_working_dir(working_dir: Option<&std::path::Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The invocation the sandbox probe runs, using the same shell and flags as real commands.
-fn probe_invocation() -> Vec<std::ffi::OsString> {
-    #[cfg(not(windows))]
-    let invocation = {
-        let shell = unix_shell();
-        vec![shell, "-c".to_string(), "exit 0".to_string()]
-    };
-    #[cfg(windows)]
-    let invocation = {
-        let shell = windows_shell();
-        let flags: &[&str] = match shell_basename(&shell).as_str() {
-            "pwsh" | "powershell" => &["-NoProfile", "-NonInteractive", "-Command"],
-            "cmd" => &["/C"],
-            _ => &["-c"],
-        };
-        let mut invocation = vec![shell];
-        invocation.extend(flags.iter().map(|flag| flag.to_string()));
-        invocation.push("exit 0".to_string());
-        invocation
-    };
-    invocation.into_iter().map(Into::into).collect()
-}
-
 const SHELL_COVERS: [&str; 1] = ["shell"];
+
+#[cfg(not(windows))]
+const FLATPAK_UNSUPPORTED: &str = "not supported inside Flatpak yet";
 
 async fn shell_plan(working_dir: Option<&std::path::Path>) -> Plan {
     #[cfg(not(windows))]
     if is_flatpak() && sandbox::requested() {
-        return Plan::Refuse(Confinement::refused("not supported inside Flatpak yet"));
+        return Plan::Refuse(Confinement::refused(FLATPAK_UNSUPPORTED));
     }
-    sandbox::plan(
-        &probe_invocation(),
-        &shell_working_dir(working_dir),
-        &SHELL_COVERS,
-    )
-    .await
+    let cwd = shell_working_dir(working_dir);
+    let probe_cwd = cwd.clone();
+    let plan = sandbox::plan(&cwd, &SHELL_COVERS, |launcher| async move {
+        build_shell_command("exit 0", Some(&probe_cwd), None, Some(&launcher)).await
+    })
+    .await;
+    // `plan` reads the config again: a launcher that appears after the check above must not
+    // be reported as active, since the Flatpak branch of `build_shell_command` ignores it.
+    #[cfg(not(windows))]
+    if is_flatpak() && !matches!(plan, Plan::Unconfined) {
+        return Plan::Refuse(Confinement::refused(FLATPAK_UNSUPPORTED));
+    }
+    plan
 }
 
 /// Confinement for shell commands run from `working_dir`, for status output (CLI, ACP).

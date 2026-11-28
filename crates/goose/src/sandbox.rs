@@ -6,30 +6,37 @@
 //! - `GOOSE_SANDBOX_COMMAND` is an argv list (YAML list in config.yaml, JSON array in the
 //!   environment). goose runs `<argv...> <program> <args...>`, and `{cwd}` in any element
 //!   becomes the working directory.
-//! - The launcher gets `GOOSE_SANDBOX_CWD` and `GOOSE_SANDBOX_READONLY` (an OS path list) in
-//!   its environment. The read-only list is every place goose later loads code or config
-//!   from outside any sandbox. A launcher that cannot keep them read-only should refuse.
+//! - The protected paths (every place goose later loads code or config from outside any
+//!   sandbox) reach the launcher in its own flags, so it needs no knowledge of goose: an
+//!   element `{readonly:--deny-write}` becomes `--deny-write <path>` for each path, and
+//!   `{readonly}` becomes the bare paths.
+//! - The launcher also gets `GOOSE_SANDBOX_CWD` and `GOOSE_SANDBOX_READONLY` (an OS path
+//!   list) in its environment, for adapters around sandboxes configured by file.
 //! - Before the first confined process in a directory, goose runs a probe under the
 //!   launcher. If it does not exit 0, nothing runs: goose never falls back to unconfined.
 //! - `GOOSE_SANDBOX_STATUS_COMMAND` (optional argv, same expansion) prints a JSON object
 //!   with `active` and `engine`, at the top level or under `confinement`. `active: false`
 //!   refuses like a failed probe.
 //!
-//! A value that is set but unusable (a plain string, an empty list, an unreadable config
-//! file) also refuses. Both programs resolve to an absolute path through goose's search
-//! paths, never relative to the workspace, so a repository cannot choose the launcher.
+//! A value that is set but unusable (a plain string, an empty list, a missing program) also
+//! refuses. Both programs resolve to an absolute path through goose's search paths, never
+//! relative to the workspace, so a repository cannot choose the launcher.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 
-use crate::config::paths::Paths;
+use crate::agents::platform_extensions::developer::shell_process::ShellProcess;
+use crate::config::paths::{Paths, SourceDirs};
 use crate::config::search_path::SearchPaths;
 use crate::config::{Config, ConfigError};
 
@@ -38,7 +45,10 @@ pub const SANDBOX_STATUS_COMMAND_KEY: &str = "GOOSE_SANDBOX_STATUS_COMMAND";
 pub const SANDBOX_CWD_ENV: &str = "GOOSE_SANDBOX_CWD";
 pub const SANDBOX_READONLY_ENV: &str = "GOOSE_SANDBOX_READONLY";
 const CWD_PLACEHOLDER: &str = "{cwd}";
+const READONLY_PLACEHOLDER: &str = "{readonly}";
+const READONLY_FLAG_PLACEHOLDER: (&str, &str) = ("{readonly:", "}");
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_OUTPUT_LIMIT: u64 = 64 * 1024;
 
 /// Paths relative to the workspace that goose or git load later, outside the sandbox.
 const WORKSPACE_READONLY: [&str; 5] = [
@@ -79,6 +89,32 @@ impl Confinement {
         }
     }
 
+    /// Off, but a config file could not be read, so a sandbox set there is not applied.
+    fn off_unverified(unreadable: &[PathBuf]) -> Self {
+        let files = unreadable
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Self {
+            reason: Some(format!(
+                "could not read {files}; a {SANDBOX_COMMAND_KEY} set there is not applied"
+            )),
+            ..Self::off()
+        }
+    }
+
+    /// Status when no sandbox is configured. Checking for config files goose skipped costs a
+    /// parse of each one, so it happens only when someone asks for the status.
+    fn unconfigured() -> Self {
+        let unreadable = Config::global().unreadable_files();
+        if unreadable.is_empty() {
+            Self::off()
+        } else {
+            Self::off_unverified(&unreadable)
+        }
+    }
+
     pub fn refused(reason: impl Into<String>) -> Self {
         Self {
             mode: SandboxMode::External,
@@ -113,7 +149,7 @@ impl Confinement {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 struct SandboxConfig {
     command: Vec<String>,
     status_command: Option<Vec<String>>,
@@ -137,9 +173,15 @@ pub fn requested() -> bool {
     !matches!(configured(), Ok(None))
 }
 
-/// Strict read: an unreadable config file must refuse, not look unset.
+/// Read like any other setting, from the config files goose can parse. A confined command
+/// can't break those files (they are protected paths); one a person breaks is skipped by
+/// all of goose and reported in the status, see [`Confinement::off_unverified`].
 fn read_argv(config: &Config, key: &str) -> Result<Option<Vec<String>>, String> {
-    match config.get_param_strict::<Vec<String>>(key) {
+    // `get_param` treats a variable it can't decode as unset and falls back to the files.
+    if std::env::var_os(key).is_some_and(|value| value.to_str().is_none()) {
+        return Err(format!("{key} is not valid UTF-8"));
+    }
+    match config.get_param::<Vec<String>>(key) {
         Err(ConfigError::NotFound(_)) => Ok(None),
         Err(error) => Err(format!(
             "{key} must be a list such as [\"my-sandbox\", \"--\"]: {error}"
@@ -161,10 +203,8 @@ fn validate_argv(key: &str, argv: Vec<String>) -> Result<Vec<String>, String> {
 /// workspace (or an ACP client) controls.
 fn check_program_path(key: &str, program: &str) -> Result<(), String> {
     let path = Path::new(program);
-    if program.contains(CWD_PLACEHOLDER) {
-        return Err(format!(
-            "{key} cannot take its program from {CWD_PLACEHOLDER}"
-        ));
+    if program.contains(CWD_PLACEHOLDER) || program.starts_with(READONLY_FLAG_PLACEHOLDER.0) {
+        return Err(format!("{key} cannot take its program from a placeholder"));
     }
     if !path.is_absolute() && path.components().count() > 1 {
         return Err(format!(
@@ -192,32 +232,84 @@ fn resolve_program(key: &str, mut argv: Vec<String>) -> Result<Vec<String>, Stri
     Ok(argv)
 }
 
-fn expand(argv: &[String], cwd: &Path) -> Vec<OsString> {
-    let cwd = cwd.to_string_lossy();
-    argv.iter()
-        .map(|arg| OsString::from(arg.replace(CWD_PLACEHOLDER, &cwd)))
-        .collect()
+fn expand(argv: &[String], cwd: &Path, readonly: &[PathBuf]) -> Vec<OsString> {
+    let mut expanded = Vec::with_capacity(argv.len());
+    for arg in argv {
+        if arg == READONLY_PLACEHOLDER {
+            expanded.extend(readonly.iter().map(|path| path.clone().into_os_string()));
+        } else if let Some(flag) = readonly_flag(arg) {
+            for path in readonly {
+                expanded.push(OsString::from(flag));
+                expanded.push(path.clone().into_os_string());
+            }
+        } else {
+            expanded.push(with_cwd(arg, cwd));
+        }
+    }
+    expanded
+}
+
+/// Joins on the OS string, so a non-UTF-8 directory reaches the launcher unchanged.
+fn with_cwd(arg: &str, cwd: &Path) -> OsString {
+    let mut expanded = OsString::new();
+    for (index, part) in arg.split(CWD_PLACEHOLDER).enumerate() {
+        if index > 0 {
+            expanded.push(cwd.as_os_str());
+        }
+        expanded.push(part);
+    }
+    expanded
+}
+
+fn readonly_flag(arg: &str) -> Option<&str> {
+    let (prefix, suffix) = READONLY_FLAG_PLACEHOLDER;
+    arg.strip_prefix(prefix)?
+        .strip_suffix(suffix)
+        .filter(|flag| !flag.is_empty())
 }
 
 /// Every place goose later reads code or config from, outside any sandbox: the config
-/// files `Config` actually loads (including `GOOSE_ADDITIONAL_CONFIG_FILES`), the user-level
-/// loaders, and the workspace loaders. A new loader adds its path here.
+/// files `Config` actually loads (including `GOOSE_ADDITIONAL_CONFIG_FILES`), the plugin and
+/// agent homes, Summon's recipe and agent directories (taken from Summon itself), and the
+/// workspace loaders. A new loader adds its path here.
 pub fn readonly_paths(cwd: &Path) -> Vec<PathBuf> {
     let mut paths = vec![
         Paths::config_dir(),
         Paths::plugins_dir(),
         Paths::agents_dir(),
     ];
-    paths.extend(Config::global().config_paths().iter().cloned());
+    // Relative entries (GOOSE_RECIPE_PATH, GOOSE_ADDITIONAL_CONFIG_FILES) are read from
+    // goose's own directory, but the launcher runs in the session's.
+    let absolute = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
+    paths.extend(SourceDirs::for_working_dir(cwd).all().map(absolute));
+    paths.extend(Config::global().config_paths().iter().map(absolute));
     paths.extend(WORKSPACE_READONLY.iter().map(|rel| cwd.join(rel)));
-    paths.dedup();
+    unique(paths)
+}
+
+/// The base list plus the launcher programs themselves: a launcher stored in a writable
+/// root could otherwise be rewritten by the command it confines.
+fn protected_paths(config: &SandboxConfig, cwd: &Path) -> Vec<PathBuf> {
+    let mut paths = readonly_paths(cwd);
+    paths.push(PathBuf::from(&config.command[0]));
+    if let Some(status_command) = &config.status_command {
+        paths.push(PathBuf::from(&status_command[0]));
+    }
+    unique(paths)
+}
+
+fn unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
     paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
 }
 
 /// Fails when a path cannot be written as an OS path list (a `:` in a Unix path): an
 /// empty or partial list would silently leave those paths writable.
-fn launcher_env(cwd: &Path) -> Result<Vec<(OsString, OsString)>, String> {
-    let readonly = std::env::join_paths(readonly_paths(cwd))
+fn launcher_env(cwd: &Path, readonly: &[PathBuf]) -> Result<Vec<(OsString, OsString)>, String> {
+    let readonly = std::env::join_paths(readonly)
         .map_err(|error| format!("{SANDBOX_READONLY_ENV} cannot list a protected path: {error}"))?;
     Ok(vec![
         (SANDBOX_CWD_ENV.into(), cwd.as_os_str().to_owned()),
@@ -254,109 +346,153 @@ pub enum Plan {
 impl Plan {
     pub fn confinement(&self) -> Confinement {
         match self {
-            Plan::Unconfined => Confinement::off(),
+            Plan::Unconfined => Confinement::unconfigured(),
             Plan::Refuse(confinement) | Plan::Confined(_, confinement) => confinement.clone(),
         }
     }
 }
 
-/// `probe` is the invocation that must succeed under the launcher, such as
-/// `["bash", "-c", "exit 0"]`; `covers` names the execution paths it confines.
-pub async fn plan(probe: &[OsString], cwd: &Path, covers: &[&'static str]) -> Plan {
+/// `probe_command` builds the probe the way the caller builds a real confined program, so
+/// both reach the launcher identically. `covers` names the execution paths it confines.
+pub async fn plan<F, Fut>(cwd: &Path, covers: &[&'static str], probe_command: F) -> Plan
+where
+    F: FnOnce(Launcher) -> Fut,
+    Fut: Future<Output = tokio::process::Command>,
+{
     let config = match configured() {
         Ok(None) => return Plan::Unconfined,
         Err(reason) => return Plan::Refuse(Confinement::refused(reason)),
         Ok(Some(config)) => config,
     };
-    let env = match launcher_env(cwd) {
+    let readonly = protected_paths(&config, cwd);
+    let env = match launcher_env(cwd, &readonly) {
         Ok(env) => env,
         Err(reason) => return Plan::Refuse(Confinement::refused(reason)),
     };
-    let argv = expand(&config.command, cwd);
-    let confinement = cached_probe(config, probe, cwd, covers, &env).await;
-    if !confinement.active {
-        return Plan::Refuse(confinement);
+    let launcher = Launcher {
+        argv: expand(&config.command, cwd, &readonly),
+        env,
+    };
+    let probe = probe_command(launcher.clone()).await;
+    let key = cache_key(&config, &probe, &readonly, cwd);
+    let confinement = cached(key, async {
+        match check(&config, probe, cwd, &readonly, &launcher.env).await {
+            Ok(engine) => Confinement::active(
+                engine.or_else(|| program_name(&config.command[0])),
+                covers.to_vec(),
+            ),
+            Err(reason) => Confinement::refused(reason),
+        }
+    })
+    .await;
+    if confinement.active {
+        Plan::Confined(launcher, confinement)
+    } else {
+        Plan::Refuse(confinement)
     }
-    Plan::Confined(Launcher { argv, env }, confinement)
 }
 
-type CacheKey = (SandboxConfig, Vec<OsString>, PathBuf);
+/// What a probe depends on: the status command, the probe's argv (launcher, shell, flags),
+/// the protected paths (which adapters read from the environment) and the directory.
+type CacheKey = (Option<Vec<String>>, Vec<OsString>, Vec<PathBuf>, PathBuf);
 type CacheSlot = Arc<Mutex<Option<Confinement>>>;
+
+fn cache_key(
+    config: &SandboxConfig,
+    probe: &tokio::process::Command,
+    readonly: &[PathBuf],
+    cwd: &Path,
+) -> CacheKey {
+    let probe = probe.as_std();
+    let argv = std::iter::once(probe.get_program())
+        .chain(probe.get_args())
+        .map(ToOwned::to_owned)
+        .collect();
+    (
+        config.status_command.clone(),
+        argv,
+        readonly.to_vec(),
+        cwd.to_path_buf(),
+    )
+}
 
 fn cache() -> &'static std::sync::Mutex<HashMap<CacheKey, CacheSlot>> {
     static CACHE: OnceLock<std::sync::Mutex<HashMap<CacheKey, CacheSlot>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
-/// Probes once per launcher, invocation and directory. Only a working sandbox is cached,
-/// so a long-lived server picks up a launcher that is fixed later. Concurrent callers for
-/// the same key wait for one probe; other keys are not blocked.
-async fn cached_probe(
-    config: SandboxConfig,
-    probe_invocation: &[OsString],
-    cwd: &Path,
-    covers: &[&'static str],
-    env: &[(OsString, OsString)],
-) -> Confinement {
-    let key = (config, probe_invocation.to_vec(), cwd.to_path_buf());
-    let slot = cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(key.clone())
-        .or_default()
-        .clone();
+/// Runs `check` once per key. Only a working sandbox is remembered, so a long-lived server
+/// picks up a launcher that is fixed later, and a failing one leaves no entry behind.
+/// Concurrent callers for the same key wait for one check; other keys are not blocked.
+async fn cached(key: CacheKey, check: impl Future<Output = Confinement>) -> Confinement {
+    let slot = cache_lock().entry(key.clone()).or_default().clone();
     let mut known = slot.lock().await;
     if let Some(confinement) = known.as_ref() {
         return confinement.clone();
     }
-    let result = probe(&key.0, probe_invocation, cwd, covers, env).await;
-    if result.active {
-        *known = Some(result.clone());
+    let confinement = check.await;
+    if confinement.active {
+        *known = Some(confinement.clone());
+    } else {
+        let mut cache = cache_lock();
+        if cache
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
+            cache.remove(&key);
+        }
     }
-    result
+    confinement
 }
 
-async fn probe(
+fn cache_lock() -> std::sync::MutexGuard<'static, HashMap<CacheKey, CacheSlot>> {
+    cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The probe has to exit 0, then the status command (if any) has to report active.
+/// Returns the engine the status command named.
+async fn check(
     config: &SandboxConfig,
-    probe_invocation: &[OsString],
+    probe: tokio::process::Command,
     cwd: &Path,
-    covers: &[&'static str],
+    readonly: &[PathBuf],
     env: &[(OsString, OsString)],
-) -> Confinement {
-    let mut argv = expand(&config.command, cwd);
-    argv.extend(probe_invocation.iter().cloned());
-    let (code, _, stderr) = match run_quiet(&argv, cwd, env).await {
-        Ok(output) => output,
-        Err(reason) => return Confinement::refused(reason),
-    };
-    if code != Some(0) {
-        return Confinement::refused(format!(
-            "probe exited with {}{}",
-            code.map_or("a signal".to_string(), |c| format!("code {c}")),
-            first_line(&stderr).map_or(String::new(), |line| format!(": {line}"))
+) -> Result<Option<String>, String> {
+    let output = run_quiet(probe, &config.command[0]).await?;
+    if output.code != Some(0) {
+        return Err(format!(
+            "probe {}{}",
+            exit_description(output.code),
+            first_line(&output.stderr).map_or(String::new(), |line| format!(": {line}"))
         ));
     }
+    match &config.status_command {
+        None => Ok(None),
+        Some(status_command) => status(status_command, cwd, readonly, env).await,
+    }
+}
 
-    let engine_from_argv = Path::new(&config.command[0])
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned());
-    let Some(status_command) = &config.status_command else {
-        return Confinement::active(engine_from_argv, covers.to_vec());
-    };
-    let (code, stdout, _) = match run_quiet(&expand(status_command, cwd), cwd, env).await {
-        Ok(output) => output,
-        Err(reason) => return Confinement::refused(reason),
-    };
-    if code != Some(0) {
-        return Confinement::refused(format!("status command exited with {code:?}"));
+async fn status(
+    status_command: &[String],
+    cwd: &Path,
+    readonly: &[PathBuf],
+    env: &[(OsString, OsString)],
+) -> Result<Option<String>, String> {
+    let argv = expand(status_command, cwd, readonly);
+    let mut command = tokio::process::Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .envs(env.iter().cloned());
+    let output = run_quiet(command, &status_command[0]).await?;
+    if output.code != Some(0) {
+        return Err(format!("status command {}", exit_description(output.code)));
     }
-    match serde_json::from_slice::<Value>(&stdout) {
-        Err(error) => Confinement::refused(format!("status command did not print JSON: {error}")),
-        Ok(json) => match parse_status(&json) {
-            Ok(engine) => Confinement::active(engine.or(engine_from_argv), covers.to_vec()),
-            Err(reason) => Confinement::refused(reason),
-        },
-    }
+    let json = serde_json::from_slice::<Value>(&output.stdout)
+        .map_err(|error| format!("status command did not print JSON: {error}"))?;
+    parse_status(&json)
 }
 
 /// A configured status command has to say `"active": true` (a JSON boolean). Anything else,
@@ -375,24 +511,71 @@ fn parse_status(json: &Value) -> Result<Option<String>, String> {
         .map(str::to_string))
 }
 
+fn program_name(program: &str) -> Option<String> {
+    Path::new(program)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+fn exit_description(code: Option<i32>) -> String {
+    code.map_or("was killed by a signal".to_string(), |code| {
+        format!("exited with code {code}")
+    })
+}
+
+struct QuietOutput {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Runs a probe or status command as its own process tree, so a timeout (or a dropped
+/// future) also stops whatever the launcher started.
 async fn run_quiet(
-    argv: &[OsString],
-    cwd: &Path,
-    env: &[(OsString, OsString)],
-) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), String> {
-    let program = argv[0].to_string_lossy();
-    let mut command = tokio::process::Command::new(&argv[0]);
+    mut command: tokio::process::Command,
+    program: &str,
+) -> Result<QuietOutput, String> {
     command
-        .args(&argv[1..])
-        .current_dir(cwd)
-        .envs(env.iter().cloned())
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(PROBE_TIMEOUT, command.output())
-        .await
-        .map_err(|_| format!("{program} did not answer in {PROBE_TIMEOUT:?}"))?
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut process = ShellProcess::spawn(&mut command)
         .map_err(|error| format!("{program} could not start: {error}"))?;
-    Ok((output.status.code(), output.stdout, output.stderr))
+    let stdout = process.child.stdout.take();
+    let stderr = process.child.stderr.take();
+    // Output first, then the exit: until the leader is reaped its process group stays
+    // reserved, so a timeout still stops a descendant that kept the pipes open.
+    let finished = tokio::time::timeout(PROBE_TIMEOUT, async {
+        let (stdout, stderr) = tokio::join!(read_capped(stdout), read_capped(stderr));
+        process.wait().await.map(|status| QuietOutput {
+            code: status.code(),
+            stdout,
+            stderr,
+        })
+    })
+    .await;
+    match finished {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => Err(format!("{program} failed: {error}")),
+        Err(_) => {
+            let _ = process.kill().await;
+            Err(format!("{program} did not answer in {PROBE_TIMEOUT:?}"))
+        }
+    }
+}
+
+/// Keeps the first `PROBE_OUTPUT_LIMIT` bytes and drains the rest, so a chatty launcher
+/// neither blocks on a full pipe nor grows goose's memory.
+async fn read_capped(stream: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(mut stream) = stream {
+        let _ = (&mut stream)
+            .take(PROBE_OUTPUT_LIMIT)
+            .read_to_end(&mut bytes)
+            .await;
+        let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+    }
+    bytes
 }
 
 fn first_line(bytes: &[u8]) -> Option<String> {
@@ -417,23 +600,69 @@ mod tests {
 
     #[test]
     fn program_never_resolves_against_the_workspace() {
-        assert!(check_program_path("K", "tartaros").is_ok());
+        assert!(check_program_path("K", "my-sandbox").is_ok());
+        #[cfg(not(windows))]
         assert!(check_program_path("K", "/usr/bin/sandbox-exec").is_ok());
+        #[cfg(windows)]
+        assert!(check_program_path("K", r"C:\tools\sandbox.exe").is_ok());
         assert!(check_program_path("K", "./sandbox").is_err());
         assert!(check_program_path("K", "bin/sandbox").is_err());
         assert!(check_program_path("K", "{cwd}/sandbox").is_err());
+        assert!(check_program_path("K", "{readonly:--x}").is_err());
     }
 
     #[test]
     fn cwd_placeholder_expands_inside_arguments() {
         let argv = vec!["box".into(), "--write={cwd}".into(), "{cwd}".into()];
         assert_eq!(
-            expand(&argv, Path::new("/w")),
+            expand(&argv, Path::new("/w"), &[]),
             vec![
                 OsString::from("box"),
                 OsString::from("--write=/w"),
                 OsString::from("/w")
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cwd_placeholder_keeps_non_utf8_directories() {
+        use std::os::unix::ffi::OsStrExt;
+        let cwd = Path::new(std::ffi::OsStr::from_bytes(b"/w\xff"));
+        assert_eq!(
+            expand(&["--write={cwd}".into()], cwd, &[]),
+            vec![OsString::from(std::ffi::OsStr::from_bytes(
+                b"--write=/w\xff"
+            ))]
+        );
+    }
+
+    #[test]
+    fn readonly_placeholder_becomes_the_launchers_own_flags() {
+        let readonly = [PathBuf::from("/a"), PathBuf::from("/b")];
+        let cwd = Path::new("/w");
+        let os = |arg: &str| OsString::from(arg);
+        assert_eq!(
+            expand(
+                &["box".into(), "{readonly:--deny-write}".into()],
+                cwd,
+                &readonly
+            ),
+            [
+                os("box"),
+                os("--deny-write"),
+                os("/a"),
+                os("--deny-write"),
+                os("/b")
+            ]
+        );
+        assert_eq!(
+            expand(&["{readonly}".into()], cwd, &readonly),
+            [os("/a"), os("/b")]
+        );
+        assert_eq!(
+            expand(&["{readonly:}".into()], cwd, &readonly),
+            [os("{readonly:}")]
         );
     }
 
@@ -453,7 +682,42 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unlistable_path_refuses_instead_of_sending_an_empty_list() {
-        assert!(launcher_env(Path::new("/w:with-colon")).is_err());
+        let cwd = Path::new("/w");
+        assert!(launcher_env(cwd, &[PathBuf::from("/a")]).is_ok());
+        assert!(launcher_env(cwd, &[PathBuf::from("/a:b")]).is_err());
+    }
+
+    #[tokio::test]
+    async fn only_a_working_sandbox_is_remembered() {
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let check = |active: bool| {
+            let runs = &runs;
+            async move {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if active {
+                    Confinement::active(None, vec!["shell"])
+                } else {
+                    Confinement::refused("probe exited with code 1")
+                }
+            }
+        };
+        let key = |dir: &str| {
+            (
+                None,
+                vec![OsString::from("box")],
+                vec![],
+                PathBuf::from(dir),
+            )
+        };
+        let count = || runs.load(std::sync::atomic::Ordering::SeqCst);
+
+        assert!(!cached(key("/cache-refused"), check(false)).await.active);
+        assert!(cached(key("/cache-refused"), check(true)).await.active);
+        assert_eq!(count(), 2, "a refusal was remembered");
+
+        assert!(cached(key("/cache-active"), check(true)).await.active);
+        assert!(cached(key("/cache-active"), check(false)).await.active);
+        assert_eq!(count(), 3, "a working sandbox was probed again");
     }
 
     #[test]
@@ -468,15 +732,37 @@ mod tests {
     }
 
     #[test]
+    fn launcher_programs_are_protected_and_paths_listed_once() {
+        let config = SandboxConfig {
+            command: vec!["/opt/box/run".into()],
+            status_command: Some(vec!["/opt/box/status".into()]),
+        };
+        let paths = protected_paths(&config, Path::new("/w"));
+        assert!(paths.contains(&PathBuf::from("/opt/box/run")));
+        assert!(paths.contains(&PathBuf::from("/opt/box/status")));
+        assert_eq!(unique(paths.clone()), paths);
+        let a = PathBuf::from("/a");
+        let b = PathBuf::from("/b");
+        assert_eq!(unique(vec![a.clone(), b.clone(), a.clone()]), vec![a, b]);
+    }
+
+    #[test]
     fn readonly_paths_cover_workspace_loaders() {
-        let paths = readonly_paths(Path::new("/w"));
-        for rel in WORKSPACE_READONLY {
-            assert!(paths.contains(&Path::new("/w").join(rel)), "{rel}");
+        let cwd = Path::new("/w");
+        let paths = readonly_paths(cwd);
+        for rel in [
+            ".agents",
+            ".goose",
+            ".config/goose",
+            ".git/hooks",
+            ".git/config",
+            ".goose/recipes",
+            ".claude/agents",
+        ] {
+            assert!(paths.contains(&cwd.join(rel)), "{rel}");
         }
         assert!(paths.contains(&Paths::config_dir()));
         assert!(paths.contains(&Paths::plugins_dir()));
-        for config_file in Config::global().config_paths() {
-            assert!(paths.contains(config_file), "{}", config_file.display());
-        }
+        assert!(paths.iter().all(|path| path.is_absolute()));
     }
 }

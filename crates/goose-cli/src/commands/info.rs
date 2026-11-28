@@ -142,7 +142,8 @@ pub async fn handle_info(verbose: bool, check: bool) -> Result<()> {
 
     let confinement = shell_confinement(None).await;
     let sandbox = match (&confinement.reason, &confinement.engine) {
-        (Some(reason), _) => format!("refused: {reason}"),
+        (Some(reason), _) if confinement.is_refused() => format!("refused: {reason}"),
+        (Some(reason), _) => format!("off ({reason})"),
         (None, Some(engine)) if confinement.active => format!("shell ({engine})"),
         (None, None) if confinement.active => "shell".to_string(),
         _ => "off".to_string(),

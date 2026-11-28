@@ -2,7 +2,7 @@ use crate::acp::custom_notifications::*;
 use crate::acp::custom_requests::*;
 pub(super) use crate::acp::response_builder::{
     agent_thinking_effort_support, build_config_options, build_mode_state, build_model_state,
-    build_provider_options, build_session_info, build_session_setup_config,
+    build_provider_options, build_session_info, build_session_setup_config, insert_confinement,
     send_session_setup_notifications, session_meta, session_provider_selection,
     session_response_meta, should_refresh_inventory_for_session_init,
 };
@@ -36,6 +36,7 @@ use crate::providers::inventory::{
     ProviderInventoryEntry, ProviderInventoryService, RefreshJobPlan, RefreshPlan,
     RefreshSkipReason,
 };
+use crate::sandbox::Confinement;
 use crate::session::session_manager::SessionUsageTotals;
 use crate::session::{
     EnabledExtensionsState, ExtensionData, ExtensionState, Session, SessionManager, SessionType,
@@ -864,6 +865,21 @@ pub(super) fn validate_absolute_cwd(cwd: &Path) -> Result<(), agent_client_proto
     Ok(())
 }
 
+/// Refuses a session whose shell would run unconfined although a sandbox was asked for.
+/// Called before anything is stored or started for that session; the result is what the
+/// session response reports.
+pub(super) async fn ensure_confinement(
+    cwd: &Path,
+) -> Result<Confinement, agent_client_protocol::Error> {
+    let confinement = shell_confinement(Some(cwd)).await;
+    if confinement.is_refused() {
+        return Err(
+            agent_client_protocol::Error::internal_error().data(confinement.refusal_message())
+        );
+    }
+    Ok(confinement)
+}
+
 impl AcpConnection {
     fn runs(&self) -> &ActiveRunRegistry {
         &self.services.runtime.runs
@@ -1115,13 +1131,7 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         session: &Session,
     ) -> Result<Vec<ExtensionLoadResult>, agent_client_protocol::Error> {
-        // Before anything starts: extensions and hooks must not run if the sandbox is refused.
-        let confinement = shell_confinement(Some(&session.working_dir)).await;
-        if confinement.is_refused() {
-            return Err(
-                agent_client_protocol::Error::internal_error().data(confinement.refusal_message())
-            );
-        }
+        ensure_confinement(&session.working_dir).await?;
         self.attach_session(cx, &session.id).await;
         if session.provider_name.is_some() {
             if let Err(error) = self.services.restore_provider_from_session(session).await {

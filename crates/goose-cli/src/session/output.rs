@@ -1554,10 +1554,11 @@ pub fn display_session_info(
             style(format!("  {}", cwd_display)).dim(),
         );
     }
-    let sandbox = match (confinement.active, &confinement.engine) {
-        (false, _) => String::new(),
-        (true, Some(engine)) => format!(" · sandbox: shell ({engine})"),
-        (true, None) => " · sandbox: shell".to_string(),
+    let sandbox = match (confinement.active, &confinement.engine, &confinement.reason) {
+        (true, Some(engine), _) => format!(" · sandbox: shell ({engine})"),
+        (true, None, _) => " · sandbox: shell".to_string(),
+        (false, _, Some(reason)) => format!(" · sandbox: off ({reason})"),
+        (false, _, None) => String::new(),
     };
     println!(
         "  {}  {}{}",

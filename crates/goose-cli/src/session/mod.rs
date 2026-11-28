@@ -59,7 +59,7 @@ use goose::conversation::message::{
 use goose::providers::inventory::ProviderInventoryService;
 use goose::session::SessionManager;
 use rustyline::EditMode;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
@@ -125,6 +125,19 @@ pub(crate) fn derive_extension_name_from_command(cmd: &str, args: &[String]) -> 
         Some((_, rest)) if !rest.is_empty() => rest.to_string(),
         _ => tail,
     }
+}
+
+/// The shell tool runs in the session's directory, which a resume can leave different from
+/// the process's.
+pub(super) async fn session_confinement(
+    services: &StateMachineServices,
+    session_id: &str,
+) -> Result<Confinement> {
+    let session = services
+        .session_manager
+        .get_session(session_id, false)
+        .await?;
+    Ok(shell_confinement(Some(&session.working_dir)).await)
 }
 
 #[derive(Serialize, Debug)]
@@ -340,6 +353,13 @@ impl CliSession {
             stats,
             extension_loading,
             loading_announced: false,
+        }
+    }
+
+    async fn confinement(&self) -> Confinement {
+        match session_confinement(&self.services, &self.session_id).await {
+            Ok(confinement) => confinement,
+            Err(_) => shell_confinement(None).await,
         }
     }
 
@@ -1621,7 +1641,7 @@ impl CliSession {
         }
 
         if is_json_mode {
-            let confinement = shell_confinement(None).await;
+            let confinement = self.confinement().await;
             let status = if terminal_error.is_some() {
                 "error"
             } else {
@@ -1684,7 +1704,7 @@ impl CliSession {
                 ),
                 None => (None, None, None, None, None, None),
             };
-            let confinement = shell_confinement(None).await;
+            let confinement = self.confinement().await;
             emit_stream_event(&StreamEvent::Complete {
                 total_tokens,
                 input_tokens,
@@ -2798,6 +2818,46 @@ fn build_switched_model_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_outputs_report_confinement() {
+        let metadata = JsonMetadata {
+            total_tokens: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_input_tokens: None,
+            cache_write_input_tokens: None,
+            cost_usd: None,
+            status: "completed".to_string(),
+            confinement: Confinement::refused("probe exited with code 1"),
+        };
+        let complete = StreamEvent::Complete {
+            total_tokens: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_input_tokens: None,
+            cache_write_input_tokens: None,
+            cost_usd: None,
+            confinement: Confinement::off(),
+        };
+        let expected = serde_json::json!({
+            "mode": "external",
+            "active": false,
+            "covers": [],
+            "reason": "probe exited with code 1",
+        });
+
+        assert_eq!(
+            serde_json::to_value(metadata).unwrap()["confinement"],
+            expected
+        );
+        let complete = serde_json::to_value(complete).unwrap();
+        assert_eq!(complete["type"], "complete");
+        assert_eq!(
+            complete["confinement"],
+            serde_json::json!({"mode": "off", "active": false, "covers": []})
+        );
+    }
     use goose::agents::extension::Envs;
     use goose::config::ExtensionConfig;
     use goose::conversation::message::MessageErrorKind;
