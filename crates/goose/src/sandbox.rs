@@ -288,14 +288,78 @@ pub fn readonly_paths(cwd: &Path) -> Vec<PathBuf> {
 }
 
 /// The base list plus the launcher programs themselves: a launcher stored in a writable
-/// root could otherwise be rewritten by the command it confines.
+/// root could otherwise be rewritten by the command it confines. A file named by absolute
+/// path in either argv (`["node", "/opt/box/adapter.mjs"]`) is launcher code too.
 fn protected_paths(config: &SandboxConfig, cwd: &Path) -> Vec<PathBuf> {
     let mut paths = readonly_paths(cwd);
     paths.push(PathBuf::from(&config.command[0]));
     if let Some(status_command) = &config.status_command {
         paths.push(PathBuf::from(&status_command[0]));
     }
+    paths.extend(
+        config
+            .command
+            .iter()
+            .chain(config.status_command.iter().flatten())
+            .map(Path::new)
+            .filter(|arg| arg.is_absolute() && arg.is_file())
+            .map(Path::to_path_buf),
+    );
     unique(paths)
+}
+
+/// The file tools run inside goose, outside the launcher. With a sandbox asked for they may
+/// not write where the shell can't: one `write` to config.yaml would otherwise turn the
+/// sandbox off for the next command.
+pub fn file_write_refusal(path: &Path, cwd: &Path) -> Option<String> {
+    let protected = match configured() {
+        Ok(None) => return None,
+        Ok(Some(config)) => protected_paths(&config, cwd),
+        Err(_) => readonly_paths(cwd),
+    };
+    let target = comparable(&resolved(path));
+    protected
+        .iter()
+        .find(|protected| target.starts_with(comparable(&resolved(protected))))
+        .map(|protected| {
+            format!(
+                "{} is read-only while {SANDBOX_COMMAND_KEY} is set: goose loads {} outside the sandbox",
+                path.display(),
+                protected.display()
+            )
+        })
+}
+
+/// Resolves the path the way the kernel will: symlinks as far as it exists, then `..`
+/// lexically through the directories a write would create. Neither a link in the workspace
+/// nor a missing directory can then alias a protected path.
+fn resolved(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            part => {
+                out.push(part);
+                if let Ok(real) = out.canonicalize() {
+                    out = real;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// macOS and Windows file systems ignore case by default, so `.GIT/HOOKS` is `.git/hooks`.
+fn comparable(path: &Path) -> PathBuf {
+    if cfg!(any(target_os = "macos", windows)) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
 }
 
 fn unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -489,6 +553,12 @@ async fn status(
     let output = run_quiet(command, &status_command[0]).await?;
     if output.code != Some(0) {
         return Err(format!("status command {}", exit_description(output.code)));
+    }
+    // Past the cap only a prefix was kept, and a prefix can still parse.
+    if output.stdout.len() as u64 >= PROBE_OUTPUT_LIMIT {
+        return Err(format!(
+            "status command printed more than {PROBE_OUTPUT_LIMIT} bytes"
+        ));
     }
     let json = serde_json::from_slice::<Value>(&output.stdout)
         .map_err(|error| format!("status command did not print JSON: {error}"))?;
@@ -741,9 +811,32 @@ mod tests {
         assert!(paths.contains(&PathBuf::from("/opt/box/run")));
         assert!(paths.contains(&PathBuf::from("/opt/box/status")));
         assert_eq!(unique(paths.clone()), paths);
+        let adapter = tempfile::NamedTempFile::new().unwrap();
+        let adapter = adapter.path().to_str().unwrap().to_string();
+        let interpreted = SandboxConfig {
+            command: vec!["/usr/bin/node".into(), adapter.clone(), "--".into()],
+            status_command: None,
+        };
+        let paths = protected_paths(&interpreted, Path::new("/w"));
+        assert!(paths.contains(&PathBuf::from(&adapter)));
+        assert!(!paths.contains(&PathBuf::from("--")));
         let a = PathBuf::from("/a");
         let b = PathBuf::from("/b");
         assert_eq!(unique(vec![a.clone(), b.clone(), a.clone()]), vec![a, b]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_follows_links_and_missing_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(root.join(".git/hooks"), root.join("link")).unwrap();
+        let hooks = root.join(".git/hooks/x");
+        assert_eq!(resolved(&root.join("link/x")), hooks);
+        assert_eq!(resolved(&root.join("new/dir/../../.git/hooks/x")), hooks);
+        assert_eq!(resolved(&root.join("./.git/./hooks/x")), hooks);
+        assert_eq!(resolved(&root.join("new/../link/x")), hooks);
     }
 
     #[test]

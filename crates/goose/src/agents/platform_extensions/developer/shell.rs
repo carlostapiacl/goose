@@ -279,7 +279,7 @@ impl ShellTool {
                 return Self::error_result("Cancelled before the command started.", None)
             }
             _ = sleep_until_deadline(deadline) => {
-                return Self::error_result("Timed out while checking the sandbox.", None)
+                return Self::timeout_result("Timed out while checking the sandbox.")
             }
             plan = shell_plan(working_dir) => plan,
         };
@@ -409,11 +409,19 @@ impl ShellTool {
     }
 
     pub fn error_result(message: &str, exit_code: Option<i32>) -> CallToolResult {
+        Self::failed_result(message, exit_code, false)
+    }
+
+    fn timeout_result(message: &str) -> CallToolResult {
+        Self::failed_result(message, None, true)
+    }
+
+    fn failed_result(message: &str, exit_code: Option<i32>, timed_out: bool) -> CallToolResult {
         let shell_output = ShellOutput {
             stdout: String::new(),
             stderr: message.to_string(),
             exit_code,
-            timed_out: false,
+            timed_out,
             output_truncated: false,
             output_collection_error: None,
             sandboxed: false,

@@ -4,7 +4,7 @@ use goose::agents::platform_extensions::developer::shell::{
     shell_confinement, ShellOutput, ShellParams, ShellTool,
 };
 use goose::agents::platform_extensions::summon::discover_filesystem_sources;
-use goose::sandbox::SandboxMode;
+use goose::sandbox::{file_write_refusal, SandboxMode};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
@@ -29,11 +29,37 @@ async fn sandbox_command_contract() {
     unset();
     unconfigured_runs_directly(&root, &work).await;
     launcher_receives_the_contract(&work).await;
+    file_tools_keep_protected_paths(&root, &work);
     failed_probe_refuses_until_fixed(&work).await;
     unusable_settings_refuse(&work).await;
     status_command_decides(&work).await;
     probe_timeout_stops_the_launcher_tree(&work.join("slow")).await;
     unset();
+    assert_eq!(
+        file_write_refusal(&work.join(".git/hooks/pre-commit"), &work),
+        None
+    );
+}
+
+// The file tools run in goose itself, so without this check one write to config.yaml
+// would drop GOOSE_SANDBOX_COMMAND for the next shell command.
+fn file_tools_keep_protected_paths(root: &Path, work: &Path) {
+    std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
+    std::os::unix::fs::symlink(work.join(".git/hooks"), work.join("hooks-link")).unwrap();
+    for path in [
+        root.join("goose-root/config/config.yaml"),
+        work.join(".git/hooks/pre-commit"),
+        work.join("hooks-link/pre-commit"),
+        work.join("new/../.git/config"),
+        work.join("recording-sandbox"),
+    ] {
+        assert!(
+            file_write_refusal(&path, work).is_some(),
+            "{} is writable",
+            path.display()
+        );
+    }
+    assert_eq!(file_write_refusal(&work.join("src/main.rs"), work), None);
 }
 
 async fn unconfigured_runs_directly(root: &Path, work: &Path) {
@@ -207,6 +233,7 @@ async fn probe_timeout_stops_the_launcher_tree(project: &Path) {
         let out = run_with_timeout(project, "echo never", 2).await;
         assert!(!out.sandboxed, "{name}");
         assert!(out.stderr.contains("Timed out"), "{name}: {out:?}");
+        assert!(out.timed_out, "{name}: {out:?}");
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         assert_dies(pid.trim(), name).await;
     }
