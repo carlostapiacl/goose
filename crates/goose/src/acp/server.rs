@@ -865,19 +865,11 @@ pub(super) fn validate_absolute_cwd(cwd: &Path) -> Result<(), agent_client_proto
     Ok(())
 }
 
-/// Refuses a session whose shell would run unconfined although a sandbox was asked for.
-/// Called before anything is stored or started for that session; the result is what the
-/// session response reports.
-pub(super) async fn ensure_confinement(
-    cwd: &Path,
-) -> Result<Confinement, agent_client_protocol::Error> {
-    let confinement = shell_confinement(Some(cwd)).await;
-    if confinement.is_refused() {
-        return Err(
-            agent_client_protocol::Error::internal_error().data(confinement.refusal_message())
-        );
-    }
-    Ok(confinement)
+/// What the session's shell will get, for the session response. A sandbox that is asked
+/// for but unavailable doesn't stop the session: the client (Desktop, an editor) decides
+/// what to do with it, and every shell call is refused while it lasts.
+pub(super) async fn session_confinement(cwd: &Path) -> Confinement {
+    shell_confinement(Some(cwd)).await
 }
 
 impl AcpConnection {
@@ -1878,9 +1870,6 @@ impl AcpConnection {
                 agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
                     .data(format!("Session not found: {}", session_id))
             })?;
-        // new, load and fork check before they store anything; a session activated on
-        // first use is checked here.
-        ensure_confinement(&session.working_dir).await?;
         self.activate_acp_session(cx, &session).await?;
         Ok(())
     }

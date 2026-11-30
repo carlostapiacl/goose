@@ -708,6 +708,26 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
     )
     .await;
 
+    if session_config.resume {
+        handle_resumed_session_workdir(&services, &session_id, session_config.interactive).await;
+    }
+
+    // A sandbox that is asked for but unavailable refuses every shell call. An interactive
+    // session still starts and its banner says why, since the person can fix it or work
+    // without the shell. A headless run has nobody to read that, so it stops here, before
+    // the session is changed or the provider starts; a new one was already refused before
+    // it was created (`handle_run_command`).
+    let confinement = super::session_confinement(&services, &session_id)
+        .await
+        .unwrap_or_else(|e| {
+            output::render_error(&format!("Failed to read session metadata: {}", e));
+            process::exit(1);
+        });
+    if confinement.is_refused() && !session_config.interactive {
+        super::report_refusal(&session_config.output_format, &confinement);
+        process::exit(1);
+    }
+
     if session_config.container.is_some() {
         session_manager
             .update(&session_id)
@@ -718,28 +738,6 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
                 output::render_error(&format!("Failed to set session container: {}", e));
                 process::exit(1);
             });
-    }
-
-    if session_config.resume {
-        handle_resumed_session_workdir(&services, &session_id, session_config.interactive).await;
-    }
-
-    // Refuses in interactive sessions too: an explicit unsandboxed run is a separate
-    // decision in #12805. Checked before the provider and extensions start.
-    let confinement = super::session_confinement(&services, &session_id)
-        .await
-        .unwrap_or_else(|e| {
-            output::render_error(&format!("Failed to read session metadata: {}", e));
-            process::exit(1);
-        });
-    if confinement.is_refused() {
-        // A session this run created (new, or the copy a fork made) would stay behind empty
-        // and become the one `--resume` picks.
-        if session_config.no_session || !session_config.resume || session_config.fork {
-            let _ = session_manager.delete_session(&session_id).await;
-        }
-        super::report_refusal(&session_config.output_format, &confinement);
-        process::exit(1);
     }
 
     let extensions_for_provider =

@@ -126,6 +126,8 @@ pub struct Config {
     guard: Mutex<()>,
     secrets_cache: Arc<Mutex<Option<HashMap<String, Value>>>>,
     generation: AtomicU64,
+    /// Files the last read skipped because they exist but can't be read or parsed.
+    skipped: Mutex<Vec<PathBuf>>,
 }
 
 enum SecretStorage {
@@ -214,6 +216,7 @@ impl Default for Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
+            skipped: Mutex::new(Vec::new()),
         };
 
         let keyring_disabled = env::var("GOOSE_DISABLE_KEYRING").is_ok()
@@ -227,6 +230,7 @@ impl Default for Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
+            skipped: Mutex::new(Vec::new()),
         }
     }
 }
@@ -450,6 +454,7 @@ impl Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
+            skipped: Mutex::new(Vec::new()),
         })
     }
 
@@ -469,6 +474,7 @@ impl Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
+            skipped: Mutex::new(Vec::new()),
         })
     }
 
@@ -484,6 +490,7 @@ impl Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
+            skipped: Mutex::new(Vec::new()),
         })
     }
 
@@ -502,13 +509,13 @@ impl Config {
         &self.config_paths
     }
 
-    /// Config files that exist but can't be read or parsed, which `load` skips.
+    /// Config files the last read skipped because they exist but can't be read or parsed.
+    /// Recorded by that read, so asking costs nothing.
     pub fn unreadable_files(&self) -> Vec<PathBuf> {
-        self.config_paths
-            .iter()
-            .filter(|path| path.exists() && read_layer(path).is_err())
-            .cloned()
-            .collect()
+        self.skipped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn clear(&self) -> Result<(), ConfigError> {
@@ -546,6 +553,7 @@ impl Config {
 
     fn load(&self) -> Result<Mapping, ConfigError> {
         let mut merged = Mapping::new();
+        let mut skipped = Vec::new();
 
         for path in &self.config_paths {
             if !path.exists() {
@@ -558,9 +566,14 @@ impl Config {
                 }
                 Err(e) => {
                     tracing::warn!("Failed to load config {:?}: {}. Skipping.", path, e);
+                    skipped.push(path.clone());
                 }
             }
         }
+        *self
+            .skipped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = skipped;
 
         crate::config::migrations::run_read_migrations(&mut merged);
 
@@ -2055,11 +2068,11 @@ mod tests {
             &secrets,
         )?;
 
-        assert_eq!(config.unreadable_files(), vec![bad, binary]);
         assert_eq!(
             config.load()?.get("unreadable_files_test_key"),
             Some(&serde_yaml::Value::from("value"))
         );
+        assert_eq!(config.unreadable_files(), vec![bad, binary]);
         Ok(())
     }
 

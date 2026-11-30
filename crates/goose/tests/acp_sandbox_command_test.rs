@@ -119,8 +119,10 @@ fn new_load_and_fork_report_the_sandbox() {
     });
 }
 
+/// A launcher that can't start doesn't close the session: the client (Desktop, an editor)
+/// learns why from the response and decides; the shell refuses every call meanwhile.
 #[test]
-fn a_refused_sandbox_stores_nothing() {
+fn a_broken_sandbox_opens_the_session_and_says_why() {
     run_test(async {
         let data_root = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
@@ -129,39 +131,52 @@ fn a_refused_sandbox_stores_nothing() {
         let source = stored_session(&session_manager, cwd.path()).await;
         let _launcher = Launcher::set(bin.path(), "broken-sandbox", "exit 78");
         let conn = new_connection(data_root.path()).await;
-        let stored = || async { session_manager.list_sessions().await.unwrap().len() };
-        let before = stored().await;
-
-        let refusals = [
-            conn.cx()
-                .send_request(NewSessionRequest::new(cwd.path()))
-                .block_task()
-                .await
-                .err(),
-            conn.cx()
-                .send_request(ForkSessionRequest::new(
-                    SessionId::new(source.id.clone()),
-                    cwd.path(),
-                ))
-                .block_task()
-                .await
-                .err(),
-            conn.cx()
-                .send_request(LoadSessionRequest::new(
-                    SessionId::new(source.id.clone()),
-                    cwd.path(),
-                ))
-                .block_task()
-                .await
-                .err(),
-        ];
-        for (request, error) in ["new", "fork", "load"].iter().zip(refusals) {
-            let error = error.unwrap_or_else(|| panic!("session/{request} was not refused"));
-            assert!(
-                format!("{error:?}").contains("probe exited with code 78"),
-                "session/{request}: {error:?}"
+        let refused = |meta: Option<&Meta>| {
+            let confinement = confinement(meta);
+            assert_eq!(confinement["mode"], "external", "{confinement}");
+            assert_eq!(confinement["active"], false, "{confinement}");
+            assert_eq!(
+                confinement["covers"],
+                serde_json::json!([]),
+                "{confinement}"
             );
-        }
-        assert_eq!(stored().await, before, "a refused request stored a session");
+            assert!(
+                confinement["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("probe exited with code 78"),
+                "{confinement}"
+            );
+        };
+
+        let created = conn
+            .cx()
+            .send_request(NewSessionRequest::new(cwd.path()))
+            .block_task()
+            .await
+            .unwrap();
+        refused(created.meta.as_ref());
+
+        let forked = conn
+            .cx()
+            .send_request(ForkSessionRequest::new(
+                SessionId::new(source.id.clone()),
+                cwd.path(),
+            ))
+            .block_task()
+            .await
+            .unwrap();
+        refused(forked.meta.as_ref());
+
+        let loaded = conn
+            .cx()
+            .send_request(LoadSessionRequest::new(
+                SessionId::new(source.id.clone()),
+                cwd.path(),
+            ))
+            .block_task()
+            .await
+            .unwrap();
+        refused(loaded.meta.as_ref());
     });
 }

@@ -385,7 +385,7 @@ impl AcpConnection {
 
         let cwd = effective_session_cwd(self.session_cwd.as_deref(), &args.cwd);
         validate_absolute_cwd(&cwd)?;
-        let confinement = ensure_confinement(&cwd).await?;
+        let confinement = session_confinement(&cwd).await;
 
         session = self
             .prepare_session_for_activation(session, cwd, args.mcp_servers, true)
