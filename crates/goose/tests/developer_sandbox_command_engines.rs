@@ -66,7 +66,14 @@ async fn sandbox_command_contract() {
             .join("tests/sandbox_launchers/goose-srt.mjs")
             .display()
             .to_string();
-        launcher_case(&work.join("srt"), &[&adapter], &[&adapter, "--status"]).await;
+        // Where the host keeps the engine from starting (bubblewrap on stock Ubuntu), the
+        // case is that goose refuses with the engine's own message instead of running.
+        match std::env::var("GOOSE_SRT_EXPECT_REFUSAL") {
+            Ok(reason) => refused_case(&work.join("srt"), &[&adapter], &reason).await,
+            Err(_) => {
+                launcher_case(&work.join("srt"), &[&adapter], &[&adapter, "--status"]).await
+            }
+        }
     }
     unset();
 }
@@ -263,6 +270,25 @@ async fn assert_dies(pid: &str, name: &str) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("{name}: the probe's grandchild outlived the timeout");
+}
+
+/// A real launcher the host won't let start: goose reports it inactive with the engine's
+/// reason and refuses the shell call, which never runs.
+async fn refused_case(project: &Path, command: &[&str], reason: &str) {
+    std::fs::create_dir_all(project).unwrap();
+    set("GOOSE_SANDBOX_COMMAND", command);
+    std::env::remove_var("GOOSE_SANDBOX_STATUS_COMMAND");
+    let confinement = shell_confinement(Some(project)).await;
+    assert!(!confinement.active, "{confinement:?}");
+    assert!(
+        confinement.reason.as_deref().unwrap_or("").contains(reason),
+        "{confinement:?}"
+    );
+    let marker = project.join("ran-unconfined");
+    let out = run(project, &touch(&marker)).await;
+    assert!(!out.sandboxed, "{out:?}");
+    assert!(out.stderr.contains(reason), "{out:?}");
+    assert!(!marker.exists(), "the shell ran although the launcher can't start");
 }
 
 /// A real launcher, when installed: writes in the workspace work; writes outside it (also

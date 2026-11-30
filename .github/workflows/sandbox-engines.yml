@@ -48,4 +48,12 @@ jobs:
       - name: Contract with real engines
         env:
           GOOSE_DISABLE_KEYRING: "1"
-        run: cargo test -p goose --test developer_sandbox_command_engines -- --nocapture
+          # Stock Ubuntu: bubblewrap can't set up its network namespace under AppArmor.
+          GOOSE_SRT_EXPECT_REFUSAL: ${{ runner.os == 'Linux' && 'RTM_NEWADDR' || '' }}
+        run: |
+          [ -n "$GOOSE_SRT_EXPECT_REFUSAL" ] || unset GOOSE_SRT_EXPECT_REFUSAL
+          cargo test -p goose --test developer_sandbox_command_engines -- --nocapture
+      - name: Contract and ACP reporting (fake launchers)
+        env:
+          GOOSE_DISABLE_KEYRING: "1"
+        run: cargo test -p goose --test developer_sandbox_command --test acp_sandbox_command_test
