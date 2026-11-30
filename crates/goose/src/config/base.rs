@@ -71,6 +71,22 @@ impl From<keyring::Error> for ConfigError {
     }
 }
 
+/// A config file that exists but can't be read or parsed. Reads skip it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableFile {
+    pub path: PathBuf,
+    /// `None` when the file couldn't even be read.
+    content: Option<String>,
+}
+
+impl UnreadableFile {
+    pub fn mentions(&self, text: &str) -> bool {
+        self.content
+            .as_deref()
+            .is_some_and(|content| content.contains(text))
+    }
+}
+
 /// Configuration management for goose.
 ///
 /// This module provides a flexible configuration system that supports:
@@ -126,8 +142,6 @@ pub struct Config {
     guard: Mutex<()>,
     secrets_cache: Arc<Mutex<Option<HashMap<String, Value>>>>,
     generation: AtomicU64,
-    /// Files the last read skipped because they exist but can't be read or parsed.
-    skipped: Mutex<Vec<PathBuf>>,
 }
 
 enum SecretStorage {
@@ -216,7 +230,6 @@ impl Default for Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
-            skipped: Mutex::new(Vec::new()),
         };
 
         let keyring_disabled = env::var("GOOSE_DISABLE_KEYRING").is_ok()
@@ -230,7 +243,6 @@ impl Default for Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
-            skipped: Mutex::new(Vec::new()),
         }
     }
 }
@@ -308,10 +320,6 @@ macro_rules! config_value {
             config_value!($key, [<$key:camel>]);
         }
     };
-}
-
-fn read_layer(path: &Path) -> Result<Mapping, ConfigError> {
-    parse_yaml_content(&std::fs::read_to_string(path)?)
 }
 
 fn parse_yaml_content(content: &str) -> Result<Mapping, ConfigError> {
@@ -454,7 +462,6 @@ impl Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
-            skipped: Mutex::new(Vec::new()),
         })
     }
 
@@ -474,7 +481,6 @@ impl Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
-            skipped: Mutex::new(Vec::new()),
         })
     }
 
@@ -490,7 +496,6 @@ impl Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
-            skipped: Mutex::new(Vec::new()),
         })
     }
 
@@ -509,13 +514,25 @@ impl Config {
         &self.config_paths
     }
 
-    /// Config files the last read skipped because they exist but can't be read or parsed.
-    /// Recorded by that read, so asking costs nothing.
-    pub fn unreadable_files(&self) -> Vec<PathBuf> {
-        self.skipped
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    /// Config files that exist but can't be read or parsed, which every read skips. Reads the
+    /// files again to find them.
+    pub fn unreadable_files(&self) -> Vec<UnreadableFile> {
+        self.read_layers().1
+    }
+
+    /// `get_param` for a setting that must not fall back silently, with the files the same read
+    /// skipped. An environment value takes precedence over every file, as in `get_param`.
+    pub fn get_param_reporting_unreadable<T: for<'de> Deserialize<'de>>(
+        &self,
+        key: &str,
+    ) -> (Result<T, ConfigError>, Vec<UnreadableFile>) {
+        if let Ok(val) = env::var(key.to_uppercase()) {
+            let value = Self::parse_env_value(&val)
+                .and_then(|value| serde_json::from_value(value).map_err(Into::into));
+            return (value, Vec::new());
+        }
+        let (values, unreadable) = self.read_layers();
+        (Self::param_from(&values, key), unreadable)
     }
 
     pub fn clear(&self) -> Result<(), ConfigError> {
@@ -533,14 +550,26 @@ impl Config {
             return Ok(Mapping::new());
         }
         let content = std::fs::read_to_string(self.write_path())?;
-        let mut values = parse_yaml_content(&content).unwrap_or_else(|e| {
-            tracing::warn!(
-                "Config file {:?} is corrupt: {}. Starting fresh.",
-                self.write_path(),
-                e
-            );
-            Mapping::new()
-        });
+        let mut values = match parse_yaml_content(&content) {
+            Ok(values) => values,
+            // Starting fresh would drop the sandbox the file asks for, and every shell command
+            // after the write would run unconfined.
+            Err(e) if content.contains(crate::sandbox::SANDBOX_COMMAND_KEY) => {
+                return Err(ConfigError::DeserializeError(format!(
+                    "{} can't be parsed and names {}; fix it before goose writes to it: {e}",
+                    self.write_path().display(),
+                    crate::sandbox::SANDBOX_COMMAND_KEY
+                )));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Config file {:?} is corrupt: {}. Starting fresh.",
+                    self.write_path(),
+                    e
+                );
+                Mapping::new()
+            }
+        };
 
         if crate::config::migrations::run_migrations(&mut values) {
             if let Err(e) = self.save_values(&values) {
@@ -552,32 +581,47 @@ impl Config {
     }
 
     fn load(&self) -> Result<Mapping, ConfigError> {
+        Ok(self.read_layers().0)
+    }
+
+    /// Merges every config file it can read and parse, and returns the others.
+    fn read_layers(&self) -> (Mapping, Vec<UnreadableFile>) {
         let mut merged = Mapping::new();
-        let mut skipped = Vec::new();
+        let mut unreadable = Vec::new();
 
         for path in &self.config_paths {
             if !path.exists() {
                 continue;
             }
-            match read_layer(path) {
+            let content = match std::fs::read_to_string(path) {
+                Ok(content) => content,
+                Err(e) => {
+                    tracing::warn!("Failed to load config {:?}: {}. Skipping.", path, e);
+                    unreadable.push(UnreadableFile {
+                        path: path.clone(),
+                        content: None,
+                    });
+                    continue;
+                }
+            };
+            match parse_yaml_content(&content) {
                 Ok(layer) => {
                     tracing::debug!("Loading config from: {:?}", path);
                     merge_config_values(&mut merged, layer);
                 }
                 Err(e) => {
                     tracing::warn!("Failed to load config {:?}: {}. Skipping.", path, e);
-                    skipped.push(path.clone());
+                    unreadable.push(UnreadableFile {
+                        path: path.clone(),
+                        content: Some(content),
+                    });
                 }
             }
         }
-        *self
-            .skipped
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = skipped;
 
         crate::config::migrations::run_read_migrations(&mut merged);
 
-        Ok(merged)
+        (merged, unreadable)
     }
 
     fn load_strict(&self) -> Result<Mapping, ConfigError> {
@@ -805,7 +849,13 @@ impl Config {
             return Ok(serde_json::from_value(value)?);
         }
 
-        let values = self.load()?;
+        Self::param_from(&self.load()?, key)
+    }
+
+    fn param_from<T: for<'de> Deserialize<'de>>(
+        values: &Mapping,
+        key: &str,
+    ) -> Result<T, ConfigError> {
         let value = values
             .get(key)
             .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
@@ -2068,11 +2118,31 @@ mod tests {
             &secrets,
         )?;
 
-        assert_eq!(
-            config.load()?.get("unreadable_files_test_key"),
-            Some(&serde_yaml::Value::from("value"))
+        let (value, unreadable) =
+            config.get_param_reporting_unreadable::<String>("unreadable_files_test_key");
+        assert_eq!(value?, "value");
+        let paths =
+            |files: Vec<UnreadableFile>| files.into_iter().map(|f| f.path).collect::<Vec<_>>();
+        assert_eq!(paths(unreadable.clone()), vec![bad.clone(), binary.clone()]);
+        assert!(unreadable[0].mentions("[unclosed"));
+        assert!(
+            !unreadable[1].mentions("\u{fffd}"),
+            "a file that can't be read says nothing"
         );
-        assert_eq!(config.unreadable_files(), vec![bad, binary]);
+        assert_eq!(paths(config.unreadable_files()), vec![bad, binary]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_corrupt_file_naming_the_sandbox_is_not_rewritten() -> Result<(), ConfigError> {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        let broken = "GOOSE_SANDBOX_COMMAND: [\"box\"\nplugins: [unclosed";
+        std::fs::write(&path, broken)?;
+        let config = Config::new_with_config_paths(vec![path.clone()], dir.path().join("secrets"))?;
+
+        assert!(config.set_param("plugins", serde_json::json!({})).is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, broken);
         Ok(())
     }
 

@@ -80,6 +80,11 @@ fn file_tools_keep_protected_paths(root: &Path, work: &Path) {
         file_write_refusal(&work.join(".goose/../notes.txt"), work),
         None
     );
+    assert_eq!(
+        file_write_refusal(&work.join("new/../.goose/../notes.txt"), work),
+        None,
+        "only `new` is created"
+    );
 
     // A linked worktree: `.git` is a file, and git runs the hooks and reads the config of
     // the directories it names.

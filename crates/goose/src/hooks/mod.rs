@@ -426,6 +426,9 @@ impl HookManager {
             crate::sandbox::note_loader_root(root);
         }
         let plugins = discover_enabled_plugins(project_root);
+        for plugin in &plugins {
+            crate::sandbox::note_loaded_dir(&plugin.root);
+        }
         Self::from_plugins(plugins)
     }
 

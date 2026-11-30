@@ -60,13 +60,13 @@ pub(super) fn launcher_env(
 
 /// The argv and environment to put in front of a confined program.
 #[derive(Debug, Clone)]
-pub struct Launcher {
-    pub argv: Vec<OsString>,
-    pub env: Vec<(OsString, OsString)>,
+pub(crate) struct Launcher {
+    pub(super) argv: Vec<OsString>,
+    pub(super) env: Vec<(OsString, OsString)>,
 }
 
 impl Launcher {
-    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    pub(crate) fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.argv[0]);
         command
             .args(&self.argv[1..])

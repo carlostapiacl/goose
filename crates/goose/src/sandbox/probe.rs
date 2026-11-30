@@ -20,12 +20,34 @@ use crate::agents::platform_extensions::developer::shell_process::ShellProcess;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const PROBE_OUTPUT_LIMIT: u64 = 64 * 1024;
 
+/// Whether the launcher is ready in `cwd`. Checked once per key while it keeps working.
+pub(super) async fn readiness(
+    config: &SandboxConfig,
+    probe: tokio::process::Command,
+    cwd: &Path,
+    readonly: &[PathBuf],
+    env: &[(OsString, OsString)],
+    covers: &[&'static str],
+) -> Confinement {
+    let key = cache_key(config, &probe, readonly, cwd);
+    cached(key, async {
+        match check(config, probe, cwd, readonly, env).await {
+            Ok(engine) => Confinement::active(
+                engine.or_else(|| program_name(&config.command[0])),
+                covers.to_vec(),
+            ),
+            Err(reason) => Confinement::refused(reason),
+        }
+    })
+    .await
+}
+
 /// What a probe depends on: the status command, the probe's argv (launcher, shell, flags),
 /// the protected paths (which adapters read from the environment) and the directory.
-pub(super) type CacheKey = (Option<Vec<String>>, Vec<OsString>, Vec<PathBuf>, PathBuf);
+type CacheKey = (Option<Vec<String>>, Vec<OsString>, Vec<PathBuf>, PathBuf);
 type CacheSlot = Arc<Mutex<Option<Confinement>>>;
 
-pub(super) fn cache_key(
+fn cache_key(
     config: &SandboxConfig,
     probe: &tokio::process::Command,
     readonly: &[PathBuf],
@@ -52,7 +74,7 @@ fn cache() -> &'static std::sync::Mutex<HashMap<CacheKey, CacheSlot>> {
 /// Runs `check` once per key. Only a working sandbox is remembered, so a long-lived server
 /// picks up a launcher that is fixed later, and a failing one leaves no entry behind.
 /// Concurrent callers for the same key wait for one check; other keys are not blocked.
-pub(super) async fn cached(key: CacheKey, check: impl Future<Output = Confinement>) -> Confinement {
+async fn cached(key: CacheKey, check: impl Future<Output = Confinement>) -> Confinement {
     let slot = cache_lock().entry(key.clone()).or_default().clone();
     let mut known = slot.lock().await;
     if let Some(confinement) = known.as_ref() {
@@ -81,7 +103,7 @@ fn cache_lock() -> std::sync::MutexGuard<'static, HashMap<CacheKey, CacheSlot>> 
 
 /// The probe has to exit 0, then the status command (if any) has to report active.
 /// Returns the engine the status command named.
-pub(super) async fn check(
+async fn check(
     config: &SandboxConfig,
     probe: tokio::process::Command,
     cwd: &Path,
@@ -119,7 +141,7 @@ async fn status(
         return Err(format!("status command {}", exit_description(output.code)));
     }
     // Past the cap only a prefix was kept, and a prefix can still parse.
-    if output.stdout.len() as u64 >= PROBE_OUTPUT_LIMIT {
+    if output.stdout.len() as u64 > PROBE_OUTPUT_LIMIT {
         return Err(format!(
             "status command printed more than {PROBE_OUTPUT_LIMIT} bytes"
         ));
@@ -145,7 +167,7 @@ fn parse_status(json: &Value) -> Result<Option<String>, String> {
         .map(str::to_string))
 }
 
-pub(super) fn program_name(program: &str) -> Option<String> {
+fn program_name(program: &str) -> Option<String> {
     Path::new(program)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -198,13 +220,14 @@ async fn run_quiet(
     }
 }
 
-/// Keeps the first `PROBE_OUTPUT_LIMIT` bytes and drains the rest, so a chatty launcher
-/// neither blocks on a full pipe nor grows goose's memory.
+/// Keeps the first `PROBE_OUTPUT_LIMIT` bytes, plus one to tell a full answer from a cut one,
+/// and drains the rest, so a chatty launcher neither blocks on a full pipe nor grows goose's
+/// memory.
 async fn read_capped(stream: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
     let mut bytes = Vec::new();
     if let Some(mut stream) = stream {
         let _ = (&mut stream)
-            .take(PROBE_OUTPUT_LIMIT)
+            .take(PROBE_OUTPUT_LIMIT + 1)
             .read_to_end(&mut bytes)
             .await;
         let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
@@ -269,5 +292,14 @@ mod tests {
         assert!(cached(key("/cache-active"), check(true)).await.active);
         assert!(cached(key("/cache-active"), check(false)).await.active);
         assert_eq!(count(), 3, "a working sandbox was probed again");
+    }
+
+    #[tokio::test]
+    async fn output_at_the_cap_is_whole_and_past_it_is_cut() {
+        let limit = PROBE_OUTPUT_LIMIT as usize;
+        let at_cap = vec![b' '; limit];
+        assert_eq!(read_capped(Some(&at_cap[..])).await.len(), limit);
+        let past_cap = vec![b' '; limit + 10];
+        assert_eq!(read_capped(Some(&past_cap[..])).await.len(), limit + 1);
     }
 }
