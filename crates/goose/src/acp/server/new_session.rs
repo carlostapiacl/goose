@@ -1,6 +1,6 @@
 use crate::acp::custom_requests::GooseExtension;
 use crate::acp::server::{
-    ensure_confinement, meta_string, meta_tags, validate_absolute_cwd, ResultExt,
+    meta_string, meta_tags, session_confinement, validate_absolute_cwd, ResultExt,
 };
 use crate::agents::ExtensionLoadResult;
 use crate::config::{Config, GooseMode};
@@ -51,7 +51,7 @@ impl AcpConnection {
             args.cwd = host_cwd.clone();
         }
         validate_absolute_cwd(&args.cwd)?;
-        let confinement = ensure_confinement(&args.cwd).await?;
+        let confinement = session_confinement(&args.cwd).await;
         let config = Config::global();
         let session_type = session_type_from_meta(args.meta.as_ref())?;
         let current_mode: GooseMode = config.get_goose_mode().unwrap_or_default();

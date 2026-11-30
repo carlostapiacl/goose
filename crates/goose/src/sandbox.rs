@@ -171,6 +171,18 @@ struct SandboxConfig {
 fn configured() -> Result<Option<SandboxConfig>, String> {
     let config = Config::global();
     let Some(command) = read_argv(config, SANDBOX_COMMAND_KEY)? else {
+        // goose skips a config file it can't parse, for every setting. One that names the
+        // sandbox was meant to set it, so running unconfined would be the wrong guess.
+        if let Some(file) = config
+            .unreadable_files()
+            .into_iter()
+            .find(|file| names_sandbox(file))
+        {
+            return Err(format!(
+                "{} can't be parsed and names {SANDBOX_COMMAND_KEY}; fix the file",
+                file.display()
+            ));
+        }
         return Ok(None);
     };
     let status_command = read_argv(config, SANDBOX_STATUS_COMMAND_KEY)?;
@@ -178,6 +190,16 @@ fn configured() -> Result<Option<SandboxConfig>, String> {
         command,
         status_command,
     }))
+}
+
+/// Only read when a config file failed to parse, so it costs nothing otherwise. A file that
+/// can't even be read says nothing either way and stays reported as unread.
+fn names_sandbox(file: &Path) -> bool {
+    std::fs::read(file).is_ok_and(|bytes| {
+        bytes
+            .windows(SANDBOX_COMMAND_KEY.len())
+            .any(|window| window == SANDBOX_COMMAND_KEY.as_bytes())
+    })
 }
 
 /// Whether a sandbox was asked for, valid or not, without probing it.
@@ -300,12 +322,48 @@ fn base_paths(cwd: &Path) -> Vec<PathBuf> {
     paths.extend(SourceDirs::for_working_dir(cwd).all().map(absolute));
     paths.extend(Config::global().config_paths().iter().map(absolute));
     paths.extend(WORKSPACE_READONLY.iter().map(|rel| cwd.join(rel)));
-    // Plugin hooks load from the process's directory, which a resumed session can leave
-    // different from its own.
-    if let Ok(process_cwd) = std::env::current_dir() {
-        paths.extend(WORKSPACE_READONLY.iter().map(|rel| process_cwd.join(rel)));
+    // In a linked worktree or a checkout with a separate git dir, `.git` is a file and git
+    // reads hooks and config from the directories it names.
+    if let Ok(canonical) = cwd.canonicalize() {
+        let own = canonical.join(".git");
+        for git_dir in crate::hints::import_files::git_metadata_directories(&canonical)
+            .into_iter()
+            .filter(|git_dir| *git_dir != own)
+        {
+            paths.push(git_dir.join("hooks"));
+            paths.push(git_dir.join("config"));
+        }
+    }
+    // Plugin hooks were loaded from the directory goose started in, which a resumed session
+    // can leave different from its own (the CLI changes into the session's directory later).
+    for root in loader_roots() {
+        paths.extend(WORKSPACE_READONLY.iter().map(|rel| root.join(rel)));
     }
     paths
+}
+
+fn loader_roots_registry() -> &'static std::sync::Mutex<Vec<PathBuf>> {
+    static ROOTS: OnceLock<std::sync::Mutex<Vec<PathBuf>>> = OnceLock::new();
+    ROOTS.get_or_init(Default::default)
+}
+
+/// Records a workspace goose loaded code from at startup (plugin hooks), so its loaders stay
+/// protected for the rest of the process whatever directory a session runs in.
+pub fn note_loader_root(root: &Path) {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut roots = loader_roots_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !roots.contains(&root) {
+        roots.push(root);
+    }
+}
+
+fn loader_roots() -> Vec<PathBuf> {
+    loader_roots_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// The base list plus the launcher programs themselves: a launcher stored in a writable
@@ -313,6 +371,14 @@ fn base_paths(cwd: &Path) -> Vec<PathBuf> {
 /// existing file, as the launcher will see it (`["node", "/opt/box/adapter.mjs"]`,
 /// `{cwd}/adapter.mjs`, a path relative to the session), is launcher code too.
 fn protected_paths(config: &SandboxConfig, cwd: &Path) -> Vec<PathBuf> {
+    protected_entries(config, cwd)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Each protected path with the comparable form it resolves to.
+fn protected_entries(config: &SandboxConfig, cwd: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut paths = base_paths(cwd);
     paths.push(PathBuf::from(&config.command[0]));
     if let Some(status_command) = &config.status_command {
@@ -327,7 +393,7 @@ fn protected_paths(config: &SandboxConfig, cwd: &Path) -> Vec<PathBuf> {
             .map(|arg| cwd.join(with_cwd(arg, cwd)))
             .filter(|path| path.is_file()),
     );
-    unique(paths)
+    unique_resolved(paths)
 }
 
 /// The file tools run inside goose, outside the launcher. With a sandbox asked for they may
@@ -336,7 +402,7 @@ fn protected_paths(config: &SandboxConfig, cwd: &Path) -> Vec<PathBuf> {
 pub fn file_write_refusal(path: &Path, cwd: &Path) -> Option<String> {
     let protected = match configured() {
         Ok(None) => return None,
-        Ok(Some(config)) => protected_paths(&config, cwd),
+        Ok(Some(config)) => protected_entries(&config, cwd),
         // Which programs are launcher code is unknown, so nothing is written, as nothing runs.
         Err(error) => {
             return Some(format!(
@@ -345,22 +411,25 @@ pub fn file_write_refusal(path: &Path, cwd: &Path) -> Option<String> {
             ))
         }
     };
-    let protected: Vec<PathBuf> = protected
-        .iter()
-        .map(|path| comparable(&resolved(path)))
-        .collect();
-    // Every directory `write` may create on the way, not only the final target: `.goose/x/..`
-    // would otherwise create `.goose/x`.
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    // The target, and every directory `write` would create on the way: `.goose/x/../../out`
+    // creates `.goose/x` although the file lands outside. Directories that already exist are
+    // only passed through.
     let mut prefix = PathBuf::new();
+    let mut checked = Vec::new();
     for component in path.components() {
         prefix.push(component);
-        let target = comparable(&resolved(&prefix));
-        if let Some(index) = protected.iter().position(|p| target.starts_with(p)) {
+        if prefix == path || std::fs::symlink_metadata(&prefix).is_err() {
+            checked.push(prefix.clone());
+        }
+    }
+    for target in checked {
+        let target = comparable(&resolved(&target));
+        if let Some((protected, _)) = protected.iter().find(|(_, real)| target.starts_with(real)) {
             return Some(format!(
                 "{} is read-only while {SANDBOX_COMMAND_KEY} is set: goose loads {} outside the sandbox",
                 path.display(),
-                protected[index].display()
+                protected.display()
             ));
         }
     }
@@ -437,6 +506,13 @@ fn comparable(path: &Path) -> PathBuf {
 /// another adds nothing, and an engine that holds absent paths with placeholders can trip
 /// on the pair. Compared resolved: a child that is a symlink out of its parent stays.
 fn unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    unique_resolved(paths)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+fn unique_resolved(paths: Vec<PathBuf>) -> Vec<(PathBuf, PathBuf)> {
     let mut seen = HashSet::new();
     let paths: Vec<(PathBuf, PathBuf)> = paths
         .into_iter()
@@ -453,7 +529,7 @@ fn unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
                 other != path && path.starts_with(other) && real.starts_with(other_real)
             })
         })
-        .map(|(path, _)| path.clone())
+        .cloned()
         .collect()
 }
 
@@ -980,6 +1056,21 @@ mod tests {
         std::os::unix::fs::symlink(root.join("loop-b"), root.join("loop-a")).unwrap();
         std::os::unix::fs::symlink(root.join("loop-a"), root.join("loop-b")).unwrap();
         let _ = resolved(&root.join("loop-a"));
+    }
+
+    #[test]
+    fn workspaces_goose_loaded_from_stay_protected_from_any_session() {
+        let started = tempfile::tempdir().unwrap();
+        let session = tempfile::tempdir().unwrap();
+        note_loader_root(started.path());
+        let paths = readonly_paths(session.path());
+        let started = std::path::absolute(started.path()).unwrap();
+        for rel in [".agents", ".goose"] {
+            assert!(
+                paths.iter().any(|path| started.join(rel).starts_with(path)),
+                "{rel} of the start directory: {paths:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

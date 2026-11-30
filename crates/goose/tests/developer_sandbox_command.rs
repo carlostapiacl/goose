@@ -74,6 +74,35 @@ fn file_tools_keep_protected_paths(root: &Path, work: &Path) {
     }
     std::fs::write(work.join("plain.txt"), "").unwrap();
     assert_eq!(file_write_refusal(&work.join("plain.txt"), work), None);
+    // Passing through a protected directory that exists creates nothing in it.
+    std::fs::create_dir_all(work.join(".goose")).unwrap();
+    assert_eq!(
+        file_write_refusal(&work.join(".goose/../notes.txt"), work),
+        None
+    );
+
+    // A linked worktree: `.git` is a file, and git runs the hooks and reads the config of
+    // the directories it names.
+    let common = root.join("main-checkout/.git");
+    let own = common.join("worktrees/linked");
+    std::fs::create_dir_all(common.join("hooks")).unwrap();
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(common.join("config"), "[core]\n").unwrap();
+    std::fs::write(own.join("commondir"), "../..\n").unwrap();
+    let linked = root.join("linked");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(linked.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
+    for path in [
+        common.join("config"),
+        common.join("hooks/pre-commit"),
+        own.join("config"),
+    ] {
+        assert!(
+            file_write_refusal(&path, &linked).is_some(),
+            "{} is writable from a linked worktree",
+            path.display()
+        );
+    }
     assert_eq!(file_write_refusal(&work.join("src/main.rs"), work), None);
 }
 
@@ -129,10 +158,11 @@ async fn unconfigured_runs_directly(root: &Path, work: &Path) {
     assert_eq!(status.mode, SandboxMode::Off);
     assert_eq!(status.reason, None);
 
-    // A config file goose can't parse is skipped, and the status says so.
+    // A config file goose can't parse is skipped like for any setting, and the status says
+    // so. One that names the sandbox was meant to set it: the shell refuses instead.
     let config = root.join("goose-root/config/config.yaml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(&config, "GOOSE_SANDBOX_COMMAND: [unclosed").unwrap();
+    std::fs::write(&config, "GOOSE_MODE: [unclosed").unwrap();
     let status = shell_confinement(Some(work)).await;
     assert_eq!(status.mode, SandboxMode::Off);
     assert!(
@@ -141,6 +171,22 @@ async fn unconfigured_runs_directly(root: &Path, work: &Path) {
             .as_deref()
             .is_some_and(|reason| reason.contains("could not read")),
         "{status:?}"
+    );
+    assert_eq!(run(work, "echo still").await.stdout.trim(), "still");
+
+    std::fs::write(&config, "GOOSE_SANDBOX_COMMAND: [unclosed").unwrap();
+    let marker = work.join("ran-with-broken-config");
+    let out = run(work, &touch(&marker)).await;
+    assert!(!out.sandboxed, "{out:?}");
+    assert!(out.stderr.contains("can't be parsed"), "{out:?}");
+    assert!(
+        !marker.exists(),
+        "ran unconfined with a broken sandbox setting"
+    );
+    assert!(shell_confinement(Some(work)).await.is_refused());
+    assert!(
+        file_write_refusal(&work.join("src/main.rs"), work).is_some(),
+        "file tools wrote with a broken sandbox setting"
     );
     std::fs::remove_file(&config).unwrap();
 

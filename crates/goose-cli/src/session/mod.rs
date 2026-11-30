@@ -127,46 +127,38 @@ pub(crate) fn derive_extension_name_from_command(cmd: &str, args: &[String]) -> 
     }
 }
 
-/// A session refused before it starts still answers in the format asked for, so a script
-/// reading `--output-format json` gets the reason instead of terminal text.
-pub(super) fn report_refusal(output_format: &str, confinement: &Confinement) {
-    print!("{}", refusal_output(output_format, confinement));
+/// A headless run refused before it starts still answers in the format asked for, in the
+/// same shape as any other run that ends in an error, so a script reading
+/// `--output-format json` gets the reason instead of terminal text.
+pub fn report_refusal(output_format: &str, confinement: &Confinement) {
+    match refusal_output(output_format, confinement) {
+        Some(line) => println!("{line}"),
+        None => output::render_error(&confinement.refusal_message()),
+    }
 }
 
-fn refusal_output(output_format: &str, confinement: &Confinement) -> String {
-    let error = confinement.refusal_message();
+fn refusal_output(output_format: &str, confinement: &Confinement) -> Option<String> {
     match output_format {
-        "json" => {
-            let output = serde_json::json!({
-                "messages": [],
-                "metadata": {
-                    "status": "refused",
-                    "error": error,
-                    "confinement": confinement,
-                },
-            });
-            format!("{output}\n")
-        }
-        "stream-json" => [
-            serde_json::to_string(&StreamEvent::Error { error }),
-            serde_json::to_string(&StreamEvent::Complete {
+        "json" => serde_json::to_string(&JsonOutput {
+            messages: Vec::new(),
+            metadata: JsonMetadata {
                 total_tokens: None,
                 input_tokens: None,
                 output_tokens: None,
                 cache_read_input_tokens: None,
                 cache_write_input_tokens: None,
                 cost_usd: None,
+                status: "error".to_string(),
                 confinement: confinement.clone(),
-            }),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|line| line + "\n")
-        .collect(),
-        _ => {
-            output::render_error(&error);
-            String::new()
-        }
+            },
+        })
+        .ok(),
+        // A run that fails ends with one `error` event and no `complete`.
+        "stream-json" => serde_json::to_string(&StreamEvent::Error {
+            error: confinement.refusal_message(),
+        })
+        .ok(),
+        _ => None,
     }
 }
 
@@ -2866,25 +2858,25 @@ mod tests {
     fn a_refused_start_answers_in_the_format_asked_for() {
         let refused = Confinement::refused("probe exited with code 1");
         let json: serde_json::Value =
-            serde_json::from_str(&refusal_output("json", &refused)).unwrap();
-        assert_eq!(json["metadata"]["status"], "refused");
-        assert_eq!(json["metadata"]["confinement"]["active"], false);
-        assert!(json["metadata"]["error"]
+            serde_json::from_str(&refusal_output("json", &refused).unwrap()).unwrap();
+        assert_eq!(json["messages"], serde_json::json!([]));
+        assert_eq!(json["metadata"]["status"], "error");
+        assert_eq!(json["metadata"]["total_tokens"], serde_json::Value::Null);
+        assert_eq!(
+            json["metadata"]["confinement"]["reason"],
+            "probe exited with code 1"
+        );
+
+        let stream = refusal_output("stream-json", &refused).unwrap();
+        assert_eq!(stream.lines().count(), 1, "{stream}");
+        let event: serde_json::Value = serde_json::from_str(&stream).unwrap();
+        assert_eq!(event["type"], "error");
+        assert!(event["error"]
             .as_str()
             .unwrap()
             .contains("probe exited with code 1"));
 
-        let lines: Vec<serde_json::Value> = refusal_output("stream-json", &refused)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0]["type"], "error");
-        assert_eq!(lines[1]["type"], "complete");
-        assert_eq!(
-            lines[1]["confinement"]["reason"],
-            "probe exited with code 1"
-        );
+        assert_eq!(refusal_output("text", &refused), None);
     }
 
     #[test]
