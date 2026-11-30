@@ -57,3 +57,9 @@ jobs:
         env:
           GOOSE_DISABLE_KEYRING: "1"
         run: cargo test -p goose --test developer_sandbox_command --test acp_sandbox_command_test
+      - name: Unit tests (sandbox, CLI reporting)
+        env:
+          GOOSE_DISABLE_KEYRING: "1"
+        run: |
+          cargo test -p goose --lib sandbox::
+          cargo test -p goose-cli --lib session::
