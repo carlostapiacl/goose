@@ -127,6 +127,49 @@ pub(crate) fn derive_extension_name_from_command(cmd: &str, args: &[String]) -> 
     }
 }
 
+/// A session refused before it starts still answers in the format asked for, so a script
+/// reading `--output-format json` gets the reason instead of terminal text.
+pub(super) fn report_refusal(output_format: &str, confinement: &Confinement) {
+    print!("{}", refusal_output(output_format, confinement));
+}
+
+fn refusal_output(output_format: &str, confinement: &Confinement) -> String {
+    let error = confinement.refusal_message();
+    match output_format {
+        "json" => {
+            let output = serde_json::json!({
+                "messages": [],
+                "metadata": {
+                    "status": "refused",
+                    "error": error,
+                    "confinement": confinement,
+                },
+            });
+            format!("{output}\n")
+        }
+        "stream-json" => [
+            serde_json::to_string(&StreamEvent::Error { error }),
+            serde_json::to_string(&StreamEvent::Complete {
+                total_tokens: None,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_input_tokens: None,
+                cache_write_input_tokens: None,
+                cost_usd: None,
+                confinement: confinement.clone(),
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|line| line + "\n")
+        .collect(),
+        _ => {
+            output::render_error(&error);
+            String::new()
+        }
+    }
+}
+
 /// The shell tool runs in the session's directory, which a resume can leave different from
 /// the process's.
 pub(super) async fn session_confinement(
@@ -2818,6 +2861,31 @@ fn build_switched_model_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_start_answers_in_the_format_asked_for() {
+        let refused = Confinement::refused("probe exited with code 1");
+        let json: serde_json::Value =
+            serde_json::from_str(&refusal_output("json", &refused)).unwrap();
+        assert_eq!(json["metadata"]["status"], "refused");
+        assert_eq!(json["metadata"]["confinement"]["active"], false);
+        assert!(json["metadata"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("probe exited with code 1"));
+
+        let lines: Vec<serde_json::Value> = refusal_output("stream-json", &refused)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["type"], "error");
+        assert_eq!(lines[1]["type"], "complete");
+        assert_eq!(
+            lines[1]["confinement"]["reason"],
+            "probe exited with code 1"
+        );
+    }
 
     #[test]
     fn json_outputs_report_confinement() {

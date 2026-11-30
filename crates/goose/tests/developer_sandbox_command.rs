@@ -3,7 +3,10 @@
 use goose::agents::platform_extensions::developer::shell::{
     shell_confinement, ShellOutput, ShellParams, ShellTool,
 };
+use goose::agents::platform_extensions::developer::DeveloperClient;
 use goose::agents::platform_extensions::summon::discover_filesystem_sources;
+use goose::agents::platform_extensions::PlatformExtension;
+use goose::agents::ToolCallContext;
 use goose::sandbox::{file_write_refusal, SandboxMode};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -30,6 +33,7 @@ async fn sandbox_command_contract() {
     unconfigured_runs_directly(&root, &work).await;
     launcher_receives_the_contract(&work).await;
     file_tools_keep_protected_paths(&root, &work);
+    file_tools_refuse_through_the_tool(&work).await;
     failed_probe_refuses_until_fixed(&work).await;
     unusable_settings_refuse(&work).await;
     status_command_decides(&work).await;
@@ -46,11 +50,20 @@ async fn sandbox_command_contract() {
 fn file_tools_keep_protected_paths(root: &Path, work: &Path) {
     std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
     std::os::unix::fs::symlink(work.join(".git/hooks"), work.join("hooks-link")).unwrap();
+    // A link to a hook that doesn't exist yet: writing through it would create the hook.
+    std::os::unix::fs::symlink(work.join(".git/hooks/post-merge"), work.join("dangling")).unwrap();
+    // A second name for a protected file.
+    std::fs::write(work.join(".git/config"), "[core]\n").unwrap();
+    std::fs::hard_link(work.join(".git/config"), work.join("config-alias")).unwrap();
     for path in [
         root.join("goose-root/config/config.yaml"),
         work.join(".git/hooks/pre-commit"),
         work.join("hooks-link/pre-commit"),
+        work.join("dangling"),
+        work.join("config-alias"),
         work.join("new/../.git/config"),
+        // `write` would create `.goose/x` on the way, though the file lands outside it.
+        work.join(".goose/x/../../out.txt"),
         work.join("recording-sandbox"),
     ] {
         assert!(
@@ -59,7 +72,53 @@ fn file_tools_keep_protected_paths(root: &Path, work: &Path) {
             path.display()
         );
     }
+    std::fs::write(work.join("plain.txt"), "").unwrap();
+    assert_eq!(file_write_refusal(&work.join("plain.txt"), work), None);
     assert_eq!(file_write_refusal(&work.join("src/main.rs"), work), None);
+}
+
+/// The same refusal reached the way the model reaches it: relative paths, through the
+/// developer extension, leaving the protected file as it was.
+async fn file_tools_refuse_through_the_tool(work: &Path) {
+    let client = DeveloperClient::new().unwrap();
+    let ctx = ToolCallContext::new("sandbox".to_owned(), Some(work.to_path_buf()), None);
+    let call = |name: &'static str, args: serde_json::Value| {
+        let client = &client;
+        let ctx = &ctx;
+        async move {
+            client
+                .call_tool(
+                    ctx,
+                    name,
+                    args.as_object().cloned(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let config = work.join(".git/config");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let write = call(
+        "write",
+        serde_json::json!({"path": ".git/config", "content": "changed"}),
+    )
+    .await;
+    assert_eq!(write.is_error, Some(true), "{write:?}");
+    let edit = call(
+        "edit",
+        serde_json::json!({"path": ".git/config", "before": "[core]", "after": "[x]"}),
+    )
+    .await;
+    assert_eq!(edit.is_error, Some(true), "{edit:?}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+    assert!(!work.join(".git/hooks/pre-commit").exists());
+    let ok = call(
+        "write",
+        serde_json::json!({"path": "notes.txt", "content": "fine"}),
+    )
+    .await;
+    assert_eq!(ok.is_error, Some(false), "{ok:?}");
 }
 
 async fn unconfigured_runs_directly(root: &Path, work: &Path) {
@@ -183,6 +242,11 @@ async fn unusable_settings_refuse(work: &Path) {
         let out = run(work, &touch(&marker)).await;
         assert!(out.stderr.contains(expected), "{expected}: {out:?}");
         assert!(!marker.exists(), "ran unconfined with {expected}");
+        // Which files are launcher code is unknown, so the file tools write nothing either.
+        assert!(
+            file_write_refusal(&work.join("src/main.rs"), work).is_some(),
+            "file tools wrote with {expected}"
+        );
     }
 }
 
@@ -240,13 +304,14 @@ async fn probe_timeout_stops_the_launcher_tree(project: &Path) {
 }
 
 async fn assert_dies(pid: &str, name: &str) {
+    // A zombie is already stopped; it only waits for its parent to reap it.
     let alive = || {
-        std::process::Command::new("kill")
-            .args(["-0", pid])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success()
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        out.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
     };
     for _ in 0..50 {
         if !alive() {

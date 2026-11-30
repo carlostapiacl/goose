@@ -733,7 +733,12 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
             process::exit(1);
         });
     if confinement.is_refused() {
-        output::render_error(&confinement.refusal_message());
+        // A session this run created (new, or the copy a fork made) would stay behind empty
+        // and become the one `--resume` picks.
+        if session_config.no_session || !session_config.resume || session_config.fork {
+            let _ = session_manager.delete_session(&session_id).await;
+        }
+        super::report_refusal(&session_config.output_format, &confinement);
         process::exit(1);
     }
 

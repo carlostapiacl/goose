@@ -1131,7 +1131,6 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         session: &Session,
     ) -> Result<Vec<ExtensionLoadResult>, agent_client_protocol::Error> {
-        ensure_confinement(&session.working_dir).await?;
         self.attach_session(cx, &session.id).await;
         if session.provider_name.is_some() {
             if let Err(error) = self.services.restore_provider_from_session(session).await {
@@ -1879,6 +1878,9 @@ impl AcpConnection {
                 agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
                     .data(format!("Session not found: {}", session_id))
             })?;
+        // new, load and fork check before they store anything; a session activated on
+        // first use is checked here.
+        ensure_confinement(&session.working_dir).await?;
         self.activate_acp_session(cx, &session).await?;
         Ok(())
     }
