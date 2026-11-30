@@ -87,7 +87,7 @@ async fn unconfigured_runs_directly(root: &Path, work: &Path) {
     // A config file goose can't parse is skipped, and the status says so.
     let config = root.join("goose-root/config/config.yaml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(&config, "GOOSE_SANDBOX_COMMAND: [unclosed").unwrap();
+    std::fs::write(&config, "GOOSE_MODE: [unclosed").unwrap();
     let status = shell_confinement(Some(work)).await;
     assert_eq!(status.mode, SandboxMode::Off);
     assert!(
