@@ -208,7 +208,7 @@ pub struct ShellOutput {
     /// Error reported by output collection after process exit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_collection_error: Option<String>,
-    /// True when the command ran under `GOOSE_SANDBOX_COMMAND`.
+    /// True when the command was handed to the `GOOSE_SANDBOX_COMMAND` launcher.
     #[serde(default)]
     pub sandboxed: bool,
 }

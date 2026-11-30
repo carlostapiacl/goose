@@ -140,6 +140,18 @@ impl Confinement {
         self.mode == SandboxMode::External && !self.active
     }
 
+    /// One line for people (`goose info`, the CLI banner): what is confined and by what, or
+    /// why nothing is.
+    pub fn summary(&self) -> String {
+        match (self.active, &self.engine, &self.reason) {
+            (true, Some(engine), _) => format!("{} ({engine})", self.covers.join(", ")),
+            (true, None, _) => self.covers.join(", "),
+            (false, _, Some(reason)) if self.is_refused() => format!("refused: {reason}"),
+            (false, _, Some(reason)) => format!("off ({reason})"),
+            (false, _, None) => "off".to_string(),
+        }
+    }
+
     pub fn refusal_message(&self) -> String {
         format!(
             "Not run: {SANDBOX_COMMAND_KEY} is set but the sandbox is not available ({}). \
@@ -273,6 +285,10 @@ fn readonly_flag(arg: &str) -> Option<&str> {
 /// agent homes, Summon's recipe and agent directories (taken from Summon itself), and the
 /// workspace loaders. A new loader adds its path here.
 pub fn readonly_paths(cwd: &Path) -> Vec<PathBuf> {
+    unique(base_paths(cwd))
+}
+
+fn base_paths(cwd: &Path) -> Vec<PathBuf> {
     let mut paths = vec![
         Paths::config_dir(),
         Paths::plugins_dir(),
@@ -284,14 +300,20 @@ pub fn readonly_paths(cwd: &Path) -> Vec<PathBuf> {
     paths.extend(SourceDirs::for_working_dir(cwd).all().map(absolute));
     paths.extend(Config::global().config_paths().iter().map(absolute));
     paths.extend(WORKSPACE_READONLY.iter().map(|rel| cwd.join(rel)));
-    unique(paths)
+    // Plugin hooks load from the process's directory, which a resumed session can leave
+    // different from its own.
+    if let Ok(process_cwd) = std::env::current_dir() {
+        paths.extend(WORKSPACE_READONLY.iter().map(|rel| process_cwd.join(rel)));
+    }
+    paths
 }
 
 /// The base list plus the launcher programs themselves: a launcher stored in a writable
-/// root could otherwise be rewritten by the command it confines. A file named by absolute
-/// path in either argv (`["node", "/opt/box/adapter.mjs"]`) is launcher code too.
+/// root could otherwise be rewritten by the command it confines. Any argument that names an
+/// existing file, as the launcher will see it (`["node", "/opt/box/adapter.mjs"]`,
+/// `{cwd}/adapter.mjs`, a path relative to the session), is launcher code too.
 fn protected_paths(config: &SandboxConfig, cwd: &Path) -> Vec<PathBuf> {
-    let mut paths = readonly_paths(cwd);
+    let mut paths = base_paths(cwd);
     paths.push(PathBuf::from(&config.command[0]));
     if let Some(status_command) = &config.status_command {
         paths.push(PathBuf::from(&status_command[0]));
@@ -301,9 +323,9 @@ fn protected_paths(config: &SandboxConfig, cwd: &Path) -> Vec<PathBuf> {
             .command
             .iter()
             .chain(config.status_command.iter().flatten())
-            .map(Path::new)
-            .filter(|arg| arg.is_absolute() && arg.is_file())
-            .map(Path::to_path_buf),
+            .filter(|arg| !arg.starts_with('-') && readonly_flag(arg).is_none())
+            .map(|arg| cwd.join(with_cwd(arg, cwd)))
+            .filter(|path| path.is_file()),
     );
     unique(paths)
 }
@@ -315,25 +337,68 @@ pub fn file_write_refusal(path: &Path, cwd: &Path) -> Option<String> {
     let protected = match configured() {
         Ok(None) => return None,
         Ok(Some(config)) => protected_paths(&config, cwd),
-        Err(_) => readonly_paths(cwd),
+        // Which programs are launcher code is unknown, so nothing is written, as nothing runs.
+        Err(error) => {
+            return Some(format!(
+                "{} was not written: the sandbox settings are unusable ({error})",
+                path.display()
+            ))
+        }
     };
-    let target = comparable(&resolved(path));
-    protected
+    let protected: Vec<PathBuf> = protected
         .iter()
-        .find(|protected| target.starts_with(comparable(&resolved(protected))))
-        .map(|protected| {
-            format!(
+        .map(|path| comparable(&resolved(path)))
+        .collect();
+    // Every directory `write` may create on the way, not only the final target: `.goose/x/..`
+    // would otherwise create `.goose/x`.
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        let target = comparable(&resolved(&prefix));
+        if let Some(index) = protected.iter().position(|p| target.starts_with(p)) {
+            return Some(format!(
                 "{} is read-only while {SANDBOX_COMMAND_KEY} is set: goose loads {} outside the sandbox",
                 path.display(),
-                protected.display()
-            )
-        })
+                protected[index].display()
+            ));
+        }
+    }
+    hard_link_refusal(&path)
+}
+
+/// A second name for a file elsewhere (a hard link made from the workspace) can't be told
+/// apart from the path alone, and writing through it changes the protected file.
+#[cfg(unix)]
+fn hard_link_refusal(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    (meta.is_file() && meta.nlink() > 1).then(|| {
+        format!(
+            "{} was not written: it has {} hard links while {SANDBOX_COMMAND_KEY} is set, and one may be a file goose loads outside the sandbox",
+            path.display(),
+            meta.nlink()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn hard_link_refusal(_path: &Path) -> Option<String> {
+    None
 }
 
 /// Resolves the path the way the kernel will: symlinks as far as it exists, then `..`
 /// lexically through the directories a write would create. Neither a link in the workspace
-/// nor a missing directory can then alias a protected path.
+/// (also one to a file not created yet) nor a missing directory can then alias a protected
+/// path.
 fn resolved(path: &Path) -> PathBuf {
+    resolved_within(path, 0)
+}
+
+/// Linux gives up after 40 links in one lookup; so does this.
+const MAX_LINKS: usize = 40;
+
+fn resolved_within(path: &Path, depth: usize) -> PathBuf {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -346,6 +411,12 @@ fn resolved(path: &Path) -> PathBuf {
                 out.push(part);
                 if let Ok(real) = out.canonicalize() {
                     out = real;
+                } else if depth < MAX_LINKS {
+                    // A dangling link: a write through it creates its target.
+                    if let Ok(target) = std::fs::read_link(&out) {
+                        let parent = out.parent().map(Path::to_path_buf).unwrap_or_default();
+                        out = resolved_within(&parent.join(target), depth + 1);
+                    }
                 }
             }
         }
@@ -674,6 +745,29 @@ fn first_line(bytes: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn summary_says_what_is_confined_or_why_not() {
+        let cases = [
+            (
+                Confinement::active(Some("tartaros".into()), vec!["shell"]),
+                "shell (tartaros)",
+            ),
+            (Confinement::active(None, vec!["shell"]), "shell"),
+            (
+                Confinement::refused("probe exited with code 1"),
+                "refused: probe exited with code 1",
+            ),
+            (
+                Confinement::off_unverified(&[PathBuf::from("/c/config.yaml")]),
+                "off (could not read /c/config.yaml; a GOOSE_SANDBOX_COMMAND set there is not applied)",
+            ),
+            (Confinement::off(), "off"),
+        ];
+        for (confinement, expected) in cases {
+            assert_eq!(confinement.summary(), expected, "{confinement:?}");
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -875,11 +969,46 @@ mod tests {
         assert_eq!(resolved(&root.join("new/dir/../../.git/hooks/x")), hooks);
         assert_eq!(resolved(&root.join("./.git/./hooks/x")), hooks);
         assert_eq!(resolved(&root.join("new/../link/x")), hooks);
+        // A link to a file not created yet resolves to where the write would land.
+        std::os::unix::fs::symlink(root.join(".git/hooks/post-merge"), root.join("dangling"))
+            .unwrap();
+        assert_eq!(
+            resolved(&root.join("dangling")),
+            root.join(".git/hooks/post-merge")
+        );
+        // A loop ends instead of recursing forever.
+        std::os::unix::fs::symlink(root.join("loop-b"), root.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(root.join("loop-a"), root.join("loop-b")).unwrap();
+        let _ = resolved(&root.join("loop-a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adapter_scripts_are_protected_wherever_they_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        std::fs::write(cwd.join("adapter.mjs"), "").unwrap();
+        std::fs::write(cwd.join("status.mjs"), "").unwrap();
+        let config = SandboxConfig {
+            command: vec![
+                "/usr/bin/node".into(),
+                "{cwd}/adapter.mjs".into(),
+                "--write".into(),
+                "{cwd}".into(),
+                "{readonly:--deny}".into(),
+            ],
+            status_command: Some(vec!["/usr/bin/node".into(), "status.mjs".into()]),
+        };
+        let paths = protected_paths(&config, &cwd);
+        assert!(paths.contains(&cwd.join("adapter.mjs")), "{paths:?}");
+        assert!(paths.contains(&cwd.join("status.mjs")), "{paths:?}");
+        assert!(!paths.contains(&cwd), "the workspace itself stays writable");
     }
 
     #[test]
     fn readonly_paths_cover_workspace_loaders() {
-        let cwd = Path::new("/w");
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
         let paths = readonly_paths(cwd);
         for rel in [
             ".agents",
