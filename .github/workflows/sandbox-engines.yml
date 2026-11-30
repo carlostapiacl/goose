@@ -38,9 +38,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           bin=$(npm root -g)/@carlostapiacl/tartaros/node_modules/@carlostapiacl/tartaros-linux-x64/bin/tartaros
+          # /usr/local/bin is writable by the runner user, so tartaros refuses it.
+          dest=/usr/local/libexec/tartaros/tartaros
+          sudo install -D -m755 "$bin" "$dest"
+          sudo "$dest" setup apparmor
           sudo rm -f /usr/local/bin/tartaros
-          sudo install -m755 "$bin" /usr/local/bin/tartaros
-          sudo /usr/local/bin/tartaros setup apparmor
+          sudo ln -s "$dest" /usr/local/bin/tartaros
           command -v tartaros
       - name: Contract with real engines
         env:
