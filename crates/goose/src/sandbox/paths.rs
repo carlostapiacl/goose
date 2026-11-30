@@ -12,22 +12,28 @@ use crate::config::paths::{Paths, SourceDirs};
 use crate::config::Config;
 
 /// Paths relative to the workspace that goose or git load later, outside the sandbox.
-const WORKSPACE_READONLY: [&str; 5] = [
+const WORKSPACE_READONLY: [&str; 6] = [
     ".agents",
     ".goose",
     ".config/goose",
     ".git/hooks",
     ".git/config",
+    ".git/config.worktree",
 ];
 
-/// Every place goose later reads code or config from, outside any sandbox: the config
-/// files `Config` actually loads (including `GOOSE_ADDITIONAL_CONFIG_FILES`), the plugin and
-/// agent homes, Summon's recipe and agent directories (taken from Summon itself), and the
-/// workspace loaders. A new loader adds its path here.
-pub fn readonly_paths(cwd: &Path) -> Vec<PathBuf> {
+/// What git loads from a git directory: hooks it runs, and config that can name programs.
+const GIT_DIR_READONLY: [&str; 3] = ["hooks", "config", "config.worktree"];
+
+#[cfg(test)]
+fn readonly_paths(cwd: &Path) -> Vec<PathBuf> {
     unique(base_paths(cwd))
 }
 
+/// Every place goose later reads code or config from, outside any sandbox: the config
+/// files `Config` actually loads (including `GOOSE_ADDITIONAL_CONFIG_FILES`), the plugin and
+/// agent homes, Summon's recipe and agent directories (taken from Summon itself), the
+/// workspace loaders, the git directories of the repository the session is in, and what
+/// goose loaded at startup. A new loader adds its path here.
 fn base_paths(cwd: &Path) -> Vec<PathBuf> {
     let mut paths = vec![
         Paths::config_dir(),
@@ -40,54 +46,67 @@ fn base_paths(cwd: &Path) -> Vec<PathBuf> {
     paths.extend(SourceDirs::for_working_dir(cwd).all().map(absolute));
     paths.extend(Config::global().config_paths().iter().map(absolute));
     paths.extend(WORKSPACE_READONLY.iter().map(|rel| cwd.join(rel)));
-    // In a linked worktree or a checkout with a separate git dir, `.git` is a file and git
-    // reads hooks and config from the directories it names.
+    // A session can run in a subdirectory of a repository, and in a linked worktree or a
+    // checkout with a separate git dir `.git` is a file naming the directories git reads.
     if let Ok(canonical) = cwd.canonicalize() {
         let own = canonical.join(".git");
-        for git_dir in crate::hints::import_files::git_metadata_directories(&canonical)
-            .into_iter()
-            .filter(|git_dir| *git_dir != own)
-        {
-            paths.push(git_dir.join("hooks"));
-            paths.push(git_dir.join("config"));
+        if let Some(top) = canonical.ancestors().find(|dir| dir.join(".git").exists()) {
+            for git_dir in crate::hints::import_files::git_metadata_directories(top)
+                .into_iter()
+                .filter(|git_dir| *git_dir != own)
+            {
+                paths.extend(GIT_DIR_READONLY.iter().map(|name| git_dir.join(name)));
+            }
         }
     }
+    let loaded = loaded();
     // Plugin hooks were loaded from the directory goose started in, which a resumed session
     // can leave different from its own (the CLI changes into the session's directory later).
-    for root in loader_roots() {
+    for root in &loaded.roots {
         paths.extend(WORKSPACE_READONLY.iter().map(|rel| root.join(rel)));
     }
+    // A plugin directory can be a link to anywhere.
+    paths.extend(loaded.dirs.iter().cloned());
     paths
 }
 
-fn loader_roots_registry() -> &'static std::sync::Mutex<Vec<PathBuf>> {
-    static ROOTS: OnceLock<std::sync::Mutex<Vec<PathBuf>>> = OnceLock::new();
-    ROOTS.get_or_init(Default::default)
+#[derive(Default)]
+struct Loaded {
+    roots: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+fn loaded() -> std::sync::MutexGuard<'static, Loaded> {
+    static LOADED: OnceLock<std::sync::Mutex<Loaded>> = OnceLock::new();
+    LOADED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn note(list: &mut Vec<PathBuf>, path: &Path) {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if !list.contains(&path) {
+        list.push(path);
+    }
 }
 
 /// Records a workspace goose loaded code from at startup (plugin hooks), so its loaders stay
 /// protected for the rest of the process whatever directory a session runs in.
-pub fn note_loader_root(root: &Path) {
-    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut roots = loader_roots_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !roots.contains(&root) {
-        roots.push(root);
-    }
+pub(crate) fn note_loader_root(root: &Path) {
+    note(&mut loaded().roots, root);
 }
 
-fn loader_roots() -> Vec<PathBuf> {
-    loader_roots_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+/// Records a directory goose loaded code from (a plugin), wherever it is.
+pub(crate) fn note_loaded_dir(dir: &Path) {
+    note(&mut loaded().dirs, dir);
 }
 
 /// The base list plus the launcher programs themselves: a launcher stored in a writable
 /// root could otherwise be rewritten by the command it confines. Any argument that names an
 /// existing file, as the launcher will see it (`["node", "/opt/box/adapter.mjs"]`,
-/// `{cwd}/adapter.mjs`, a path relative to the session), is launcher code too.
+/// `{cwd}/adapter.mjs`, a path relative to the session, `--config=policy.json`), is launcher
+/// code or settings too.
 pub(super) fn protected_paths(config: &SandboxConfig, cwd: &Path) -> Vec<PathBuf> {
     protected_entries(config, cwd)
         .into_iter()
@@ -107,7 +126,11 @@ fn protected_entries(config: &SandboxConfig, cwd: &Path) -> Vec<(PathBuf, PathBu
             .command
             .iter()
             .chain(config.status_command.iter().flatten())
-            .filter(|arg| !arg.starts_with('-') && readonly_flag(arg).is_none())
+            .filter(|arg| readonly_flag(arg).is_none())
+            .filter_map(|arg| match arg.strip_prefix('-') {
+                Some(flag) => flag.split_once('=').map(|(_, value)| value),
+                None => Some(arg.as_str()),
+            })
             .map(|arg| cwd.join(with_cwd(arg, cwd)))
             .filter(|path| path.is_file()),
     );
@@ -131,18 +154,19 @@ pub fn file_write_refusal(path: &Path, cwd: &Path) -> Option<String> {
     };
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     // The target, and every directory `write` would create on the way: `.goose/x/../../out`
-    // creates `.goose/x` although the file lands outside. Directories that already exist are
-    // only passed through.
+    // creates `.goose/x` although the file lands outside. Directories that already exist,
+    // also reached through `..` from one that doesn't yet, are only passed through.
     let mut prefix = PathBuf::new();
     let mut checked = Vec::new();
     for component in path.components() {
         prefix.push(component);
-        if prefix == path || std::fs::symlink_metadata(&prefix).is_err() {
-            checked.push(prefix.clone());
+        let real = resolved(&prefix);
+        if prefix == path || std::fs::symlink_metadata(&real).is_err() {
+            checked.push(real);
         }
     }
-    for target in checked {
-        let target = comparable(&resolved(&target));
+    for real in checked {
+        let target = comparable(&real);
         if let Some((protected, _)) = protected.iter().find(|(_, real)| target.starts_with(real)) {
             return Some(format!(
                 "{} is read-only while {SANDBOX_COMMAND_KEY} is set: goose loads {} outside the sandbox",
@@ -220,9 +244,7 @@ fn comparable(path: &Path) -> PathBuf {
     }
 }
 
-/// A launcher treats each entry as its whole subtree, so an entry that resolves inside
-/// another adds nothing, and an engine that holds absent paths with placeholders can trip
-/// on the pair. Compared resolved: a child that is a symlink out of its parent stays.
+#[cfg(test)]
 fn unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     unique_resolved(paths)
         .into_iter()
@@ -230,6 +252,9 @@ fn unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A launcher treats each entry as its whole subtree, so an entry that resolves inside
+/// another adds nothing, and an engine that holds absent paths with placeholders can trip
+/// on the pair. Compared resolved: a child that is a symlink out of its parent stays.
 fn unique_resolved(paths: Vec<PathBuf>) -> Vec<(PathBuf, PathBuf)> {
     let mut seen = HashSet::new();
     let paths: Vec<(PathBuf, PathBuf)> = paths
@@ -348,10 +373,12 @@ mod tests {
         let cwd = dir.path().canonicalize().unwrap();
         std::fs::write(cwd.join("adapter.mjs"), "").unwrap();
         std::fs::write(cwd.join("status.mjs"), "").unwrap();
+        std::fs::write(cwd.join("policy.json"), "").unwrap();
         let config = SandboxConfig {
             command: vec![
                 "/usr/bin/node".into(),
                 "{cwd}/adapter.mjs".into(),
+                "--config={cwd}/policy.json".into(),
                 "--write".into(),
                 "{cwd}".into(),
                 "{readonly:--deny}".into(),
@@ -361,7 +388,46 @@ mod tests {
         let paths = protected_paths(&config, &cwd);
         assert!(paths.contains(&cwd.join("adapter.mjs")), "{paths:?}");
         assert!(paths.contains(&cwd.join("status.mjs")), "{paths:?}");
+        assert!(paths.contains(&cwd.join("policy.json")), "{paths:?}");
         assert!(!paths.contains(&cwd), "the workspace itself stays writable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_linked_from_elsewhere_stays_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared = root.join("shared/demo");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(root.join("work/.agents/plugins")).unwrap();
+        let link = root.join("work/.agents/plugins/demo");
+        std::os::unix::fs::symlink(&shared, &link).unwrap();
+        note_loaded_dir(&link);
+        let config = SandboxConfig {
+            command: vec!["/bin/sh".into()],
+            status_command: None,
+        };
+        let protected = protected_entries(&config, &root.join("elsewhere"));
+        let target = comparable(&resolved(&shared.join("hooks/hooks.json")));
+        assert!(
+            protected.iter().any(|(_, real)| target.starts_with(real)),
+            "{protected:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_in_a_subdirectory_protects_its_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let paths = readonly_paths(&repo.join("src"));
+        for name in GIT_DIR_READONLY {
+            assert!(
+                paths.contains(&repo.join(".git").join(name)),
+                "{name}: {paths:?}"
+            );
+        }
     }
 
     #[test]
@@ -375,6 +441,7 @@ mod tests {
             ".config/goose",
             ".git/hooks",
             ".git/config",
+            ".git/config.worktree",
             ".goose/recipes",
             ".claude/agents",
         ] {

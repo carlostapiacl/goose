@@ -714,9 +714,9 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
 
     // A sandbox that is asked for but unavailable refuses every shell call. An interactive
     // session still starts and its banner says why, since the person can fix it or work
-    // without the shell. A headless run has nobody to read that, so it stops here, before
-    // the session is changed or the provider starts; a new one was already refused before
-    // it was created (`handle_run_command`).
+    // without the shell. A headless caller has nobody to read that, so it stops here, before
+    // the session is changed or the agent starts. `goose run` already checked before creating
+    // or resuming its session (`handle_run_command`); this covers `goose term run`.
     let confinement = super::session_confinement(&services, &session_id)
         .await
         .unwrap_or_else(|e| {

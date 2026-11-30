@@ -32,33 +32,34 @@ use std::future::Future;
 use std::path::Path;
 
 pub use confinement::{Confinement, SandboxMode};
-pub use launcher::Launcher;
-pub use paths::{file_write_refusal, note_loader_root, readonly_paths};
-pub use settings::requested;
+pub(crate) use launcher::Launcher;
+pub use paths::file_write_refusal;
+pub(crate) use paths::{note_loaded_dir, note_loader_root};
+pub(crate) use settings::requested;
 
 use launcher::{expand, launcher_env};
 use paths::protected_paths;
-use probe::{cache_key, cached, check, program_name};
+use probe::readiness;
 use settings::configured;
 
-pub const SANDBOX_COMMAND_KEY: &str = "GOOSE_SANDBOX_COMMAND";
-pub const SANDBOX_STATUS_COMMAND_KEY: &str = "GOOSE_SANDBOX_STATUS_COMMAND";
-pub const SANDBOX_CWD_ENV: &str = "GOOSE_SANDBOX_CWD";
-pub const SANDBOX_READONLY_ENV: &str = "GOOSE_SANDBOX_READONLY";
+pub(crate) const SANDBOX_COMMAND_KEY: &str = "GOOSE_SANDBOX_COMMAND";
+const SANDBOX_STATUS_COMMAND_KEY: &str = "GOOSE_SANDBOX_STATUS_COMMAND";
+const SANDBOX_CWD_ENV: &str = "GOOSE_SANDBOX_CWD";
+const SANDBOX_READONLY_ENV: &str = "GOOSE_SANDBOX_READONLY";
 const CWD_PLACEHOLDER: &str = "{cwd}";
 const READONLY_PLACEHOLDER: &str = "{readonly}";
 const READONLY_FLAG_PLACEHOLDER: (&str, &str) = ("{readonly:", "}");
 
 /// What the next confined process runs under.
 #[derive(Debug, Clone)]
-pub enum Plan {
+pub(crate) enum Plan {
     Unconfined,
     Refuse(Confinement),
     Confined(Launcher, Confinement),
 }
 
 impl Plan {
-    pub fn confinement(&self) -> Confinement {
+    pub(crate) fn confinement(&self) -> Confinement {
         match self {
             Plan::Unconfined => Confinement::unconfigured(),
             Plan::Refuse(confinement) | Plan::Confined(_, confinement) => confinement.clone(),
@@ -68,7 +69,7 @@ impl Plan {
 
 /// `probe_command` builds the probe the way the caller builds a real confined program, so
 /// both reach the launcher identically. `covers` names the execution paths it confines.
-pub async fn plan<F, Fut>(cwd: &Path, covers: &[&'static str], probe_command: F) -> Plan
+pub(crate) async fn plan<F, Fut>(cwd: &Path, covers: &[&'static str], probe_command: F) -> Plan
 where
     F: FnOnce(Launcher) -> Fut,
     Fut: Future<Output = tokio::process::Command>,
@@ -88,17 +89,7 @@ where
         env,
     };
     let probe = probe_command(launcher.clone()).await;
-    let key = cache_key(&config, &probe, &readonly, cwd);
-    let confinement = cached(key, async {
-        match check(&config, probe, cwd, &readonly, &launcher.env).await {
-            Ok(engine) => Confinement::active(
-                engine.or_else(|| program_name(&config.command[0])),
-                covers.to_vec(),
-            ),
-            Err(reason) => Confinement::refused(reason),
-        }
-    })
-    .await;
+    let confinement = readiness(&config, probe, cwd, &readonly, &launcher.env, covers).await;
     if confinement.active {
         Plan::Confined(launcher, confinement)
     } else {

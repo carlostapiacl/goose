@@ -52,10 +52,14 @@ impl Confinement {
         }
     }
 
-    /// Status when no sandbox is configured. Checking for config files goose skipped costs a
-    /// parse of each one, so it happens only when someone asks for the status.
+    /// Status when no sandbox is configured. Finding the config files goose skips costs a read
+    /// of each one, so it happens only when someone asks for the status.
     pub(super) fn unconfigured() -> Self {
-        let unreadable = Config::global().unreadable_files();
+        let unreadable: Vec<PathBuf> = Config::global()
+            .unreadable_files()
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
         if unreadable.is_empty() {
             Self::off()
         } else {

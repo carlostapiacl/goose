@@ -2193,6 +2193,15 @@ fn parse_run_input(
     }
 }
 
+async fn refuse_headless_start(dir: &std::path::Path, output_format: &str) {
+    let confinement =
+        goose::agents::platform_extensions::developer::shell::shell_confinement(Some(dir)).await;
+    if confinement.is_refused() {
+        crate::session::report_refusal(output_format, &confinement);
+        std::process::exit(1);
+    }
+}
+
 async fn handle_run_command(
     input_opts: InputOptions,
     identifier: Option<Identifier>,
@@ -2205,20 +2214,6 @@ async fn handle_run_command(
     #[cfg(feature = "telemetry")]
     if run_behavior.interactive && get_telemetry_choice().is_none() {
         configure_telemetry_consent_dialog()?;
-    }
-
-    // A new headless run whose sandbox can't start would refuse every shell call with
-    // nobody there to see it: stop before printing anything or storing a session. A resumed
-    // one is checked in its own directory by `build_session`.
-    if !run_behavior.interactive && !run_behavior.resume {
-        let confinement = goose::agents::platform_extensions::developer::shell::shell_confinement(
-            Some(&std::env::current_dir()?),
-        )
-        .await;
-        if confinement.is_refused() {
-            crate::session::report_refusal(&output_opts.output_format, &confinement);
-            std::process::exit(1);
-        }
     }
 
     let parsed = parse_run_input(&input_opts, output_opts.quiet)?;
@@ -2238,6 +2233,14 @@ async fn handle_run_command(
         }
     }
 
+    // A headless run whose sandbox can't start would refuse every shell call with nobody
+    // there to see it: stop before storing a session or starting the agent, in the directory
+    // the run will use.
+    let headless = !run_behavior.interactive;
+    if headless && !run_behavior.resume {
+        refuse_headless_start(&std::env::current_dir()?, &output_opts.output_format).await;
+    }
+
     let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
     let session_id = get_or_create_session_id(
         identifier,
@@ -2246,6 +2249,14 @@ async fn handle_run_command(
         goose_mode,
     )
     .await?;
+
+    if headless && run_behavior.resume {
+        if let Some(id) = &session_id {
+            if let Ok(resumed) = SessionManager::instance().get_session(id, false).await {
+                refuse_headless_start(&resumed.working_dir, &output_opts.output_format).await;
+            }
+        }
+    }
 
     let mut session = build_session(SessionBuilderConfig {
         session_id,

@@ -18,18 +18,6 @@ pub(super) struct SandboxConfig {
 pub(super) fn configured() -> Result<Option<SandboxConfig>, String> {
     let config = Config::global();
     let Some(command) = read_argv(config, SANDBOX_COMMAND_KEY)? else {
-        // goose skips a config file it can't parse, for every setting. One that names the
-        // sandbox was meant to set it, so running unconfined would be the wrong guess.
-        if let Some(file) = config
-            .unreadable_files()
-            .into_iter()
-            .find(|file| names_sandbox(file))
-        {
-            return Err(format!(
-                "{} can't be parsed and names {SANDBOX_COMMAND_KEY}; fix the file",
-                file.display()
-            ));
-        }
         return Ok(None);
     };
     let status_command = read_argv(config, SANDBOX_STATUS_COMMAND_KEY)?;
@@ -39,30 +27,28 @@ pub(super) fn configured() -> Result<Option<SandboxConfig>, String> {
     }))
 }
 
-/// Only read when a config file failed to parse, so it costs nothing otherwise. A file that
-/// can't even be read says nothing either way and stays reported as unread.
-fn names_sandbox(file: &Path) -> bool {
-    std::fs::read(file).is_ok_and(|bytes| {
-        bytes
-            .windows(SANDBOX_COMMAND_KEY.len())
-            .any(|window| window == SANDBOX_COMMAND_KEY.as_bytes())
-    })
-}
-
 /// Whether a sandbox was asked for, valid or not, without probing it.
-pub fn requested() -> bool {
+pub(crate) fn requested() -> bool {
     !matches!(configured(), Ok(None))
 }
 
-/// Read like any other setting, from the config files goose can parse. A confined command
-/// can't break those files (they are protected paths); one a person breaks is skipped by
-/// all of goose and reported in the status, see [`Confinement::off_unverified`].
+/// Read like any other setting. A confined command can't break the config files (they are
+/// protected paths), but a person can, and goose skips a file it can't parse for every
+/// setting. One that names this key was meant to set it: neither another file's value nor
+/// none at all is what it asked for.
 fn read_argv(config: &Config, key: &str) -> Result<Option<Vec<String>>, String> {
     // `get_param` treats a variable it can't decode as unset and falls back to the files.
     if std::env::var_os(key).is_some_and(|value| value.to_str().is_none()) {
         return Err(format!("{key} is not valid UTF-8"));
     }
-    match config.get_param::<Vec<String>>(key) {
+    let (value, unreadable) = config.get_param_reporting_unreadable::<Vec<String>>(key);
+    if let Some(file) = unreadable.iter().find(|file| file.mentions(key)) {
+        return Err(format!(
+            "{} can't be parsed and names {key}; fix the file",
+            file.path.display()
+        ));
+    }
+    match value {
         Err(ConfigError::NotFound(_)) => Ok(None),
         Err(error) => Err(format!(
             "{key} must be a list such as [\"my-sandbox\", \"--\"]: {error}"
@@ -135,5 +121,26 @@ mod tests {
         assert!(check_program_path("K", "bin/sandbox").is_err());
         assert!(check_program_path("K", "{cwd}/sandbox").is_err());
         assert!(check_program_path("K", "{readonly:--x}").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_file_naming_the_key_wins_over_another_files_value() {
+        let key = "GOOSE_SANDBOX_LAYERS_TEST";
+        let dir = tempfile::tempdir().unwrap();
+        let [readable, broken] = ["readable.yaml", "broken.yaml"].map(|name| dir.path().join(name));
+        std::fs::write(&readable, format!("{key}: [\"/bin/sh\"]\n")).unwrap();
+        let config = Config::new_with_config_paths(
+            vec![readable, broken.clone()],
+            dir.path().join("secrets"),
+        )
+        .unwrap();
+
+        std::fs::write(&broken, format!("{key}: [unclosed")).unwrap();
+        let error = read_argv(&config, key).unwrap_err();
+        assert!(error.contains("can't be parsed"), "{error}");
+
+        std::fs::write(&broken, "OTHER: [unclosed").unwrap();
+        assert!(read_argv(&config, key).unwrap().is_some());
     }
 }
