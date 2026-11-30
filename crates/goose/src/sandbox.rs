@@ -362,11 +362,27 @@ fn comparable(path: &Path) -> PathBuf {
     }
 }
 
+/// A launcher treats each entry as its whole subtree, so an entry that resolves inside
+/// another adds nothing, and an engine that holds absent paths with placeholders can trip
+/// on the pair. Compared resolved: a child that is a symlink out of its parent stays.
 fn unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
-    paths
+    let paths: Vec<(PathBuf, PathBuf)> = paths
         .into_iter()
-        .filter(|path| seen.insert(path.clone()))
+        .filter(|path| !path.as_os_str().is_empty() && seen.insert(path.clone()))
+        .map(|path| {
+            let real = comparable(&resolved(&path));
+            (path, real)
+        })
+        .collect();
+    paths
+        .iter()
+        .filter(|(path, real)| {
+            !paths.iter().any(|(other, other_real)| {
+                other != path && path.starts_with(other) && real.starts_with(other_real)
+            })
+        })
+        .map(|(path, _)| path.clone())
         .collect()
 }
 
@@ -822,7 +838,29 @@ mod tests {
         assert!(!paths.contains(&PathBuf::from("--")));
         let a = PathBuf::from("/a");
         let b = PathBuf::from("/b");
-        assert_eq!(unique(vec![a.clone(), b.clone(), a.clone()]), vec![a, b]);
+        assert_eq!(
+            unique(vec![a.clone(), b.clone(), a.join("x"), a.clone()]),
+            vec![a, b]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_entries_are_listed_once_unless_a_link_leaves_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let goose = root.join(".goose");
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        assert_eq!(
+            unique(vec![goose.clone(), goose.join("agents"), PathBuf::new()]),
+            vec![goose.clone()]
+        );
+        std::fs::create_dir_all(&goose).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), goose.join("recipes")).unwrap();
+        assert_eq!(
+            unique(vec![goose.clone(), goose.join("recipes")]),
+            vec![goose.clone(), goose.join("recipes")]
+        );
     }
 
     #[cfg(unix)]
@@ -852,8 +890,15 @@ mod tests {
             ".goose/recipes",
             ".claude/agents",
         ] {
-            assert!(paths.contains(&cwd.join(rel)), "{rel}");
+            assert!(
+                paths.iter().any(|path| cwd.join(rel).starts_with(path)),
+                "{rel}"
+            );
         }
+        assert!(
+            !paths.contains(&cwd.join(".goose/recipes")),
+            "nested entries are listed once, under their ancestor"
+        );
         assert!(paths.contains(&Paths::config_dir()));
         assert!(paths.contains(&Paths::plugins_dir()));
         assert!(paths.iter().all(|path| path.is_absolute()));
