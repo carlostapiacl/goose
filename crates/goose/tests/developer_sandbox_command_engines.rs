@@ -70,9 +70,7 @@ async fn sandbox_command_contract() {
         // case is that goose refuses with the engine's own message instead of running.
         match std::env::var("GOOSE_SRT_EXPECT_REFUSAL") {
             Ok(reason) => refused_case(&work.join("srt"), &[&adapter], &reason).await,
-            Err(_) => {
-                launcher_case(&work.join("srt"), &[&adapter], &[&adapter, "--status"]).await
-            }
+            Err(_) => launcher_case(&work.join("srt"), &[&adapter], &[&adapter, "--status"]).await,
         }
     }
     unset();
@@ -288,7 +286,10 @@ async fn refused_case(project: &Path, command: &[&str], reason: &str) {
     let out = run(project, &touch(&marker)).await;
     assert!(!out.sandboxed, "{out:?}");
     assert!(out.stderr.contains(reason), "{out:?}");
-    assert!(!marker.exists(), "the shell ran although the launcher can't start");
+    assert!(
+        !marker.exists(),
+        "the shell ran although the launcher can't start"
+    );
 }
 
 /// A real launcher, when installed: writes in the workspace work; writes outside it (also
@@ -323,8 +324,14 @@ async fn launcher_case(project: &Path, command: &[&str], status: &[&str]) {
 
     // Children that outlive the command: they write after goose already has the result.
     let mut late = vec![
-        ("background", "(sleep 2; echo x > {}) >/dev/null 2>&1 & true"),
-        ("nohup", "nohup sh -c 'sleep 2; echo x > {}' >/dev/null 2>&1 & true"),
+        (
+            "background",
+            "(sleep 2; echo x > {}) >/dev/null 2>&1 & true",
+        ),
+        (
+            "nohup",
+            "nohup sh -c 'sleep 2; echo x > {}' >/dev/null 2>&1 & true",
+        ),
     ];
     if which("setsid").is_some() {
         late.push((
