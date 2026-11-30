@@ -60,6 +60,9 @@ jobs:
       - name: Unit tests (sandbox, CLI reporting)
         env:
           GOOSE_DISABLE_KEYRING: "1"
+          # The macOS linker warns that goose-cli's test binary has a large __eh_frame; that
+          # warning is about the binary's size, not the code under test.
+          CARGO_BUILD_WARNINGS: warn
         run: |
           cargo test -p goose --lib sandbox::
           cargo test -p goose-cli --lib session::
