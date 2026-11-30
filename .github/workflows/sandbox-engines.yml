@@ -33,7 +33,10 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat ripgrep; else brew install ripgrep; fi
           npm i -g @carlostapiacl/tartaros@0.1.0-alpha.28 @anthropic-ai/sandbox-runtime@0.0.83
           tartaros version; srt --version; rg --version | head -1
-          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true
+          echo "restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
+      - name: tartaros setup apparmor (stock Ubuntu restricts user namespaces)
+        if: runner.os == 'Linux'
+        run: sudo "$(command -v tartaros)" setup apparmor
       - name: Contract with real engines
         env:
           GOOSE_DISABLE_KEYRING: "1"
