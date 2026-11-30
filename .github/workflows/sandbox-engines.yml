@@ -36,7 +36,12 @@ jobs:
           echo "restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
       - name: tartaros setup apparmor (stock Ubuntu restricts user namespaces)
         if: runner.os == 'Linux'
-        run: sudo "$(command -v tartaros)" setup apparmor
+        run: |
+          bin=$(npm root -g)/@carlostapiacl/tartaros/node_modules/@carlostapiacl/tartaros-linux-x64/bin/tartaros
+          sudo rm -f /usr/local/bin/tartaros
+          sudo install -m755 "$bin" /usr/local/bin/tartaros
+          sudo /usr/local/bin/tartaros setup apparmor
+          command -v tartaros
       - name: Contract with real engines
         env:
           GOOSE_DISABLE_KEYRING: "1"
