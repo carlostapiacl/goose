@@ -1,0 +1,40 @@
+# Verification for aaif-goose/goose#12805, on this fork only: the launcher contract
+# against real engines (tartaros, sandbox-runtime). Not part of any upstream PR.
+name: sandbox-engines
+
+on:
+  push:
+    branches: [verify/sandbox-engines]
+
+concurrency:
+  group: sandbox-engines-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  engines:
+    if: github.repository == 'carlostapiacl/goose'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: sandbox-engines
+      - name: Engines
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat ripgrep; else brew install ripgrep; fi
+          npm i -g @carlostapiacl/tartaros@0.1.0-alpha.28 @anthropic-ai/sandbox-runtime@0.0.83
+          tartaros version; srt --version; rg --version | head -1
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true
+      - name: Contract with real engines
+        env:
+          GOOSE_DISABLE_KEYRING: "1"
+        run: cargo test -p goose --test developer_sandbox_command_engines -- --nocapture
