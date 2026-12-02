@@ -99,8 +99,12 @@ fn file_tools_keep_protected_paths(root: &Path, work: &Path) {
     std::fs::write(linked.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
     for path in [
         common.join("config"),
+        common.join("config.worktree"),
         common.join("hooks/pre-commit"),
         own.join("config"),
+        // The pointers that say which directories those are.
+        linked.join(".git"),
+        own.join("commondir"),
     ] {
         assert!(
             file_write_refusal(&path, &linked).is_some(),
