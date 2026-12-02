@@ -188,9 +188,16 @@ fn system_config_path() -> PathBuf {
     }
 }
 
+/// Relative entries are fixed against the directory goose starts in: the CLI changes into a
+/// resumed session's directory later, and a file read from there instead would be a different
+/// file, or none.
 fn additional_config_paths_from_env() -> Vec<PathBuf> {
     env::var_os("GOOSE_ADDITIONAL_CONFIG_FILES")
-        .map(|value| env::split_paths(&value).collect())
+        .map(|value| {
+            env::split_paths(&value)
+                .map(|path| std::path::absolute(&path).unwrap_or(path))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -593,8 +600,18 @@ impl Config {
             if !path.exists() {
                 continue;
             }
-            let content = match std::fs::read_to_string(path) {
-                Ok(content) => content,
+            let content = match std::fs::read(path).map(String::from_utf8) {
+                Ok(Ok(content)) => content,
+                // Not UTF-8: skipped like any file that doesn't parse, but its text is kept so
+                // a key it names is still found.
+                Ok(Err(e)) => {
+                    tracing::warn!("Failed to load config {:?}: {}. Skipping.", path, e);
+                    unreadable.push(UnreadableFile {
+                        path: path.clone(),
+                        content: Some(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                    });
+                    continue;
+                }
                 Err(e) => {
                     tracing::warn!("Failed to load config {:?}: {}. Skipping.", path, e);
                     unreadable.push(UnreadableFile {
@@ -2125,12 +2142,41 @@ mod tests {
             |files: Vec<UnreadableFile>| files.into_iter().map(|f| f.path).collect::<Vec<_>>();
         assert_eq!(paths(unreadable.clone()), vec![bad.clone(), binary.clone()]);
         assert!(unreadable[0].mentions("[unclosed"));
-        assert!(
-            !unreadable[1].mentions("\u{fffd}"),
-            "a file that can't be read says nothing"
-        );
+        assert!(!unreadable[1].mentions("unreadable_files_test_key"));
         assert_eq!(paths(config.unreadable_files()), vec![bad, binary]);
         Ok(())
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_still_says_which_keys_it_names() -> Result<(), ConfigError> {
+        let dir = TempDir::new().unwrap();
+        let [file, secrets] = ["config.yaml", "secrets"].map(|name| dir.path().join(name));
+        std::fs::write(&file, b"not_utf8_test_key: [\"x\"]\n# caf\xe9\n")?;
+        let config = Config::new_with_config_paths(vec![file.clone()], &secrets)?;
+
+        let (value, unreadable) =
+            config.get_param_reporting_unreadable::<Vec<String>>("not_utf8_test_key");
+        assert!(value.is_err(), "a file that doesn't decode is skipped");
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0].path, file);
+        assert!(unreadable[0].mentions("not_utf8_test_key"));
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn relative_additional_config_files_are_fixed_at_startup() {
+        let _guard = env_lock::lock_env([(
+            "GOOSE_ADDITIONAL_CONFIG_FILES",
+            Some("relative-policy.yaml"),
+        )]);
+        let expected = env::current_dir().unwrap().join("relative-policy.yaml");
+        let config = Config::default();
+        assert!(
+            config.config_paths().contains(&expected),
+            "{:?}",
+            config.config_paths()
+        );
     }
 
     #[test]
