@@ -24,6 +24,9 @@ pub struct Confinement {
     pub covers: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What holding the protected paths costs, as the launcher reported it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl Confinement {
@@ -34,6 +37,7 @@ impl Confinement {
             engine: None,
             covers: Vec::new(),
             reason: None,
+            notes: Vec::new(),
         }
     }
 
@@ -74,16 +78,22 @@ impl Confinement {
             engine: None,
             covers: Vec::new(),
             reason: Some(reason.into()),
+            notes: Vec::new(),
         }
     }
 
-    pub(super) fn active(engine: Option<String>, covers: Vec<&'static str>) -> Self {
+    pub(super) fn active(
+        engine: Option<String>,
+        covers: Vec<&'static str>,
+        notes: Vec<String>,
+    ) -> Self {
         Self {
             mode: SandboxMode::External,
             active: true,
             engine,
             covers,
             reason: None,
+            notes,
         }
     }
 
@@ -95,9 +105,14 @@ impl Confinement {
     /// One line for people (`goose info`, the CLI banner): what is confined and by what, or
     /// why nothing is.
     pub fn summary(&self) -> String {
+        let notes = if self.notes.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", self.notes.join("; "))
+        };
         match (self.active, &self.engine, &self.reason) {
-            (true, Some(engine), _) => format!("{} ({engine})", self.covers.join(", ")),
-            (true, None, _) => self.covers.join(", "),
+            (true, Some(engine), _) => format!("{} ({engine}){notes}", self.covers.join(", ")),
+            (true, None, _) => format!("{}{notes}", self.covers.join(", ")),
             (false, _, Some(reason)) if self.is_refused() => format!("refused: {reason}"),
             (false, _, Some(reason)) => format!("off ({reason})"),
             (false, _, None) => "off".to_string(),
@@ -122,10 +137,18 @@ mod tests {
     fn summary_says_what_is_confined_or_why_not() {
         let cases = [
             (
-                Confinement::active(Some("tartaros".into()), vec!["shell"]),
-                "shell (tartaros)",
+                Confinement::active(Some("landlock".into()), vec!["shell"], vec![]),
+                "shell (landlock)",
             ),
-            (Confinement::active(None, vec!["shell"]), "shell"),
+            (Confinement::active(None, vec!["shell"], vec![]), "shell"),
+            (
+                Confinement::active(
+                    Some("landlock".into()),
+                    vec!["shell"],
+                    vec!["/w/.git/hooks: no new entries in /w/.git".into()],
+                ),
+                "shell (landlock); /w/.git/hooks: no new entries in /w/.git",
+            ),
             (
                 Confinement::refused("probe exited with code 1"),
                 "refused: probe exited with code 1",
@@ -145,7 +168,7 @@ mod tests {
     fn refused_only_when_a_sandbox_was_asked_for() {
         assert!(!Confinement::off().is_refused());
         assert!(Confinement::refused("x").is_refused());
-        assert!(!Confinement::active(None, vec!["shell"]).is_refused());
+        assert!(!Confinement::active(None, vec!["shell"], vec![]).is_refused());
         assert_eq!(
             serde_json::to_value(Confinement::off()).unwrap()["mode"],
             json!("off")

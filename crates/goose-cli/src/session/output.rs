@@ -1782,6 +1782,7 @@ mod tests {
             engine: Some("srt".into()),
             covers: vec!["shell"],
             reason: None,
+            notes: vec![],
         };
         assert_eq!(banner_sandbox(&active), " · sandbox: shell (srt)");
         assert_eq!(

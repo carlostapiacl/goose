@@ -32,9 +32,10 @@ pub(super) async fn readiness(
     let key = cache_key(config, &probe, readonly, cwd);
     cached(key, async {
         match check(config, probe, cwd, readonly, env).await {
-            Ok(engine) => Confinement::active(
+            Ok(Status { engine, notes }) => Confinement::active(
                 engine.or_else(|| program_name(&config.command[0])),
                 covers.to_vec(),
+                notes,
             ),
             Err(reason) => Confinement::refused(reason),
         }
@@ -101,15 +102,22 @@ fn cache_lock() -> std::sync::MutexGuard<'static, HashMap<CacheKey, CacheSlot>> 
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The probe has to exit 0, then the status command (if any) has to report active.
-/// Returns the engine the status command named.
+/// What a status command reported about a working sandbox.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Status {
+    engine: Option<String>,
+    notes: Vec<String>,
+}
+
+/// The probe has to exit 0, then the status command (if any) has to report active and
+/// every protected path as held.
 async fn check(
     config: &SandboxConfig,
     probe: tokio::process::Command,
     cwd: &Path,
     readonly: &[PathBuf],
     env: &[(OsString, OsString)],
-) -> Result<Option<String>, String> {
+) -> Result<Status, String> {
     let output = run_quiet(probe, &config.command[0]).await?;
     if output.code != Some(0) {
         return Err(format!(
@@ -119,7 +127,7 @@ async fn check(
         ));
     }
     match &config.status_command {
-        None => Ok(None),
+        None => Ok(Status::default()),
         Some(status_command) => status(status_command, cwd, readonly, env).await,
     }
 }
@@ -129,7 +137,7 @@ async fn status(
     cwd: &Path,
     readonly: &[PathBuf],
     env: &[(OsString, OsString)],
-) -> Result<Option<String>, String> {
+) -> Result<Status, String> {
     let argv = expand(status_command, cwd, readonly);
     let mut command = tokio::process::Command::new(&argv[0]);
     command
@@ -148,12 +156,19 @@ async fn status(
     }
     let json = serde_json::from_slice::<Value>(&output.stdout)
         .map_err(|error| format!("status command did not print JSON: {error}"))?;
-    parse_status(&json)
+    parse_status(&json, readonly)
 }
 
 /// A configured status command has to say `"active": true` (a JSON boolean). Anything else,
 /// including a missing field or the string `"true"`, refuses.
-fn parse_status(json: &Value) -> Result<Option<String>, String> {
+///
+/// It also has to list each protected path under `readonly` with `"held": true`. Landlock,
+/// for one, can't take a subpath back from a writable parent, so a launcher may run and
+/// still leave `.git/hooks` writable; only the launcher knows. A path it leaves out, or
+/// reports as not held, refuses like an inactive sandbox. A held path can carry a `note`
+/// on what holding it costs (for example, no new files in its parent), shown with the
+/// status.
+fn parse_status(json: &Value, readonly: &[PathBuf]) -> Result<Status, String> {
     let object = json.get("confinement").unwrap_or(json);
     if object.get("active") != Some(&Value::Bool(true)) {
         return Err(format!(
@@ -161,10 +176,47 @@ fn parse_status(json: &Value) -> Result<Option<String>, String> {
             object.get("active").unwrap_or(&Value::Null)
         ));
     }
-    Ok(object
-        .get("engine")
-        .and_then(Value::as_str)
-        .map(str::to_string))
+    let reported = object
+        .get("readonly")
+        .or_else(|| json.get("readonly"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let entry = |path: &Path| {
+        reported
+            .iter()
+            .find(|entry| entry.get("path").and_then(Value::as_str).map(Path::new) == Some(path))
+    };
+    let mut notes = Vec::new();
+    let mut unheld = Vec::new();
+    for path in readonly {
+        match entry(path) {
+            Some(entry) if entry.get("held") == Some(&Value::Bool(true)) => {
+                if let Some(note) = entry.get("note").and_then(Value::as_str) {
+                    notes.push(format!("{}: {note}", path.display()));
+                }
+            }
+            _ => unheld.push(path.display().to_string()),
+        }
+    }
+    if !unheld.is_empty() {
+        let more = match unheld.len() {
+            0..=3 => String::new(),
+            count => format!(" and {} more", count - 3),
+        };
+        unheld.truncate(3);
+        return Err(format!(
+            "status command did not report \"held\": true for {}{more}",
+            unheld.join(", ")
+        ));
+    }
+    Ok(Status {
+        engine: object
+            .get("engine")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        notes,
+    })
 }
 
 fn program_name(program: &str) -> Option<String> {
@@ -251,14 +303,66 @@ mod tests {
     #[test]
     fn status_must_report_active_true() {
         assert_eq!(
-            parse_status(&json!({"confinement": {"active": true, "engine": "landlock"}})),
-            Ok(Some("landlock".into()))
+            parse_status(
+                &json!({"confinement": {"active": true, "engine": "landlock"}}),
+                &[]
+            ),
+            Ok(Status {
+                engine: Some("landlock".into()),
+                notes: vec![]
+            })
         );
-        assert_eq!(parse_status(&json!({"active": true})), Ok(None));
-        assert!(parse_status(&json!({"active": false})).is_err());
-        assert!(parse_status(&json!({"active": "false"})).is_err());
-        assert!(parse_status(&json!({"active": "true"})).is_err());
-        assert!(parse_status(&json!({})).is_err());
+        assert_eq!(
+            parse_status(&json!({"active": true}), &[]),
+            Ok(Status::default())
+        );
+        for active in [json!(false), json!("false"), json!("true")] {
+            assert!(parse_status(&json!({ "active": active }), &[]).is_err());
+        }
+        assert!(parse_status(&json!({}), &[]).is_err());
+    }
+
+    #[test]
+    fn status_must_report_every_protected_path_held() {
+        let hooks = PathBuf::from("/w/.git/hooks");
+        let config = PathBuf::from("/c/config.yaml");
+        let readonly = [hooks.clone(), config.clone()];
+        let held = |path: &Path| json!({"path": path, "held": true});
+
+        let all_held = json!({"active": true, "readonly": [held(&hooks), held(&config)]});
+        assert_eq!(parse_status(&all_held, &readonly), Ok(Status::default()));
+        let under_confinement =
+            json!({"confinement": {"active": true, "readonly": [held(&hooks), held(&config)]}});
+        assert!(parse_status(&under_confinement, &readonly).is_ok());
+
+        let reason = parse_status(&json!({"active": true}), &readonly).unwrap_err();
+        assert!(
+            reason.ends_with("for /w/.git/hooks, /c/config.yaml"),
+            "{reason}"
+        );
+        let many: Vec<PathBuf> = (1..=5).map(|n| PathBuf::from(format!("/p{n}"))).collect();
+        let reason = parse_status(&json!({"active": true}), &many).unwrap_err();
+        assert!(reason.ends_with("for /p1, /p2, /p3 and 2 more"), "{reason}");
+
+        let refusals = [
+            json!({"active": true, "readonly": [held(&hooks)]}),
+            json!({"active": true, "readonly": [held(&hooks), {"path": config, "held": false}]}),
+            json!({"active": true, "readonly": [held(&hooks), {"path": config, "held": "true"}]}),
+            json!({"active": true, "readonly": [held(&hooks), {"path": config}]}),
+        ];
+        for status in refusals {
+            let reason = parse_status(&status, &readonly).unwrap_err();
+            assert!(reason.ends_with("for /c/config.yaml"), "{status}: {reason}");
+        }
+
+        let with_cost = json!({"active": true, "readonly": [
+            {"path": hooks, "held": true, "note": "no new entries in /w/.git"},
+            held(&config),
+        ]});
+        assert_eq!(
+            parse_status(&with_cost, &readonly).unwrap().notes,
+            vec!["/w/.git/hooks: no new entries in /w/.git".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -269,7 +373,7 @@ mod tests {
             async move {
                 runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if active {
-                    Confinement::active(None, vec!["shell"])
+                    Confinement::active(None, vec!["shell"], vec![])
                 } else {
                     Confinement::refused("probe exited with code 1")
                 }

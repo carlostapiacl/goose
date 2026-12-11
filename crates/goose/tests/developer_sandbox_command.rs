@@ -308,17 +308,44 @@ async fn unusable_settings_refuse(work: &Path) {
 async fn status_command_decides(work: &Path) {
     let marker = work.join("ran-unconfined");
     let pass = script(work, "pass-sandbox", "exec \"$@\"");
-    let named = script(
-        work,
-        "named-status",
-        "echo '{\"active\":true,\"engine\":\"landlock\"}'",
-    );
+    let named = status_script(work, "named-status", "landlock", "", "");
     set("GOOSE_SANDBOX_COMMAND", &[&pass]);
     set("GOOSE_SANDBOX_STATUS_COMMAND", &[&named]);
-    assert_eq!(
-        shell_confinement(Some(work)).await.engine.as_deref(),
-        Some("landlock")
+    let confinement = shell_confinement(Some(work)).await;
+    assert!(confinement.active, "{confinement:?}");
+    assert_eq!(confinement.engine.as_deref(), Some("landlock"));
+    assert!(confinement.notes.is_empty(), "{confinement:?}");
+
+    // The launcher runs, but can't keep the repository's hooks read-only.
+    let unheld = status_script(work, "unheld-status", "landlock", "*/.git/hooks", "");
+    set("GOOSE_SANDBOX_STATUS_COMMAND", &[&unheld]);
+    let out = run(work, &touch(&marker)).await;
+    let hooks = work.join(".git/hooks").display().to_string();
+    assert!(
+        out.stderr.contains("did not report \"held\": true") && out.stderr.contains(&hooks),
+        "{out:?}"
     );
+    assert!(!marker.exists());
+    assert!(shell_confinement(Some(work)).await.is_refused());
+
+    // Held, at a cost the launcher names: it runs, and the cost is reported.
+    let costly = status_script(
+        work,
+        "costly-status",
+        "landlock",
+        "",
+        "*/.git/hooks) note=',\"note\":\"no new entries in its parent\"' ;;",
+    );
+    set("GOOSE_SANDBOX_STATUS_COMMAND", &[&costly]);
+    let confinement = shell_confinement(Some(work)).await;
+    assert!(confinement.active, "{confinement:?}");
+    assert_eq!(
+        confinement.notes,
+        vec![format!("{hooks}: no new entries in its parent")]
+    );
+    assert!(confinement
+        .summary()
+        .ends_with("no new entries in its parent"));
 
     // Same launcher, already known to work: another status command is checked anew.
     let inactive = script(
@@ -413,6 +440,33 @@ fn script(dir: &Path, name: &str, body: &str) -> String {
     std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path.display().to_string()
+}
+
+/// A status command that reports `engine` and each path in `GOOSE_SANDBOX_READONLY` as held,
+/// except those matching the `case` pattern `unheld`. `note_case` holds extra `case` arms that
+/// set `note` for some paths.
+fn status_script(dir: &Path, name: &str, engine: &str, unheld: &str, note_case: &str) -> String {
+    let unheld_arm = if unheld.is_empty() {
+        String::new()
+    } else {
+        format!("{unheld}) continue ;;")
+    };
+    script(
+        dir,
+        name,
+        &format!(
+            r#"printf '{{"active":true,"engine":"{engine}","readonly":['
+sep=
+IFS=:
+for p in $GOOSE_SANDBOX_READONLY; do
+  note=
+  case "$p" in {unheld_arm} {note_case} esac
+  printf '%s{{"path":"%s","held":true%s}}' "$sep" "$p" "$note"
+  sep=,
+done
+printf ']}}'"#
+        ),
+    )
 }
 
 fn set(key: &str, argv: &[&str]) {
