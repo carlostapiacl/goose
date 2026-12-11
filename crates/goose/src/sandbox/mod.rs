@@ -15,8 +15,10 @@
 //! - Before the first confined process in a directory, goose runs a probe under the
 //!   launcher. If it does not exit 0, nothing runs: goose never falls back to unconfined.
 //! - `GOOSE_SANDBOX_STATUS_COMMAND` (optional argv, same expansion) prints a JSON object
-//!   with `active` and `engine`, at the top level or under `confinement`. `active: false`
-//!   refuses like a failed probe.
+//!   with `active`, `engine` and `readonly`, at the top level or under `confinement`.
+//!   `readonly` lists each protected path as `{"path", "held", "note"}`. `active: false`,
+//!   or a protected path missing or not `held: true`, refuses like a failed probe; a `note`
+//!   on a held path is shown with the status.
 //!
 //! A value that is set but unusable (a plain string, an empty list, a missing program) also
 //! refuses. Both programs resolve to an absolute path through goose's search paths, never

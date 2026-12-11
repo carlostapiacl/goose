@@ -12,17 +12,19 @@ use crate::config::paths::{Paths, SourceDirs};
 use crate::config::Config;
 
 /// Paths relative to the workspace that goose or git load later, outside the sandbox.
-const WORKSPACE_READONLY: [&str; 6] = [
+const WORKSPACE_READONLY: [&str; 7] = [
     ".agents",
     ".goose",
     ".config/goose",
     ".git/hooks",
     ".git/config",
     ".git/config.worktree",
+    ".git/commondir",
 ];
 
-/// What git loads from a git directory: hooks it runs, and config that can name programs.
-const GIT_DIR_READONLY: [&str; 3] = ["hooks", "config", "config.worktree"];
+/// What git loads from a git directory: hooks it runs, config that can name programs, and
+/// `commondir`, which moves both somewhere else.
+const GIT_DIR_READONLY: [&str; 4] = ["hooks", "config", "config.worktree", "commondir"];
 
 #[cfg(test)]
 fn readonly_paths(cwd: &Path) -> Vec<PathBuf> {
@@ -50,11 +52,19 @@ fn base_paths(cwd: &Path) -> Vec<PathBuf> {
     // checkout with a separate git dir `.git` is a file naming the directories git reads.
     if let Ok(canonical) = cwd.canonicalize() {
         let own = canonical.join(".git");
-        if let Some(top) = canonical.ancestors().find(|dir| dir.join(".git").exists()) {
-            for git_dir in crate::hints::import_files::git_metadata_directories(top)
-                .into_iter()
-                .filter(|git_dir| *git_dir != own)
-            {
+        // The nearest `.git` that names a git directory: one that names none doesn't hide the
+        // repository above it.
+        let repository = canonical.ancestors().find_map(|dir| {
+            let git_dirs = crate::hints::import_files::git_metadata_directories(dir);
+            (!git_dirs.is_empty()).then(|| (dir.join(".git"), git_dirs))
+        });
+        if let Some((dot_git, git_dirs)) = repository {
+            // A `.git` file is the pointer to the git directory: rewriting it moves git's hooks
+            // and config to wherever it then names.
+            if std::fs::symlink_metadata(&dot_git).is_ok_and(|metadata| metadata.is_file()) {
+                paths.push(dot_git);
+            }
+            for git_dir in git_dirs.into_iter().filter(|git_dir| *git_dir != own) {
                 paths.extend(GIT_DIR_READONLY.iter().map(|name| git_dir.join(name)));
             }
         }
@@ -422,11 +432,55 @@ mod tests {
         std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let paths = readonly_paths(&repo.join("src"));
-        for name in GIT_DIR_READONLY {
+        for name in ["hooks", "config", "config.worktree", "commondir"] {
             assert!(
                 paths.contains(&repo.join(".git").join(name)),
                 "{name}: {paths:?}"
             );
+        }
+        let at_top = readonly_paths(&repo);
+        assert!(
+            at_top.contains(&repo.join(".git/commondir")),
+            "in its own directory too: {at_top:?}"
+        );
+    }
+
+    #[test]
+    fn a_git_file_that_names_nothing_does_not_hide_the_repository_above() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(repo.join("vendor/lib/src")).unwrap();
+        std::fs::write(repo.join("vendor/lib/.git"), "not a pointer\n").unwrap();
+        let paths = readonly_paths(&repo.join("vendor/lib/src"));
+        for name in ["hooks", "config"] {
+            assert!(
+                paths.contains(&repo.join(".git").join(name)),
+                "{name}: {paths:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_git_file_of_a_linked_worktree_is_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let own = root.join("main/.git/worktrees/linked");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("commondir"), "../..\n").unwrap();
+        let linked = root.join("linked");
+        std::fs::create_dir_all(linked.join("src")).unwrap();
+        std::fs::write(linked.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
+        for cwd in [linked.clone(), linked.join("src")] {
+            let paths = readonly_paths(&cwd);
+            for path in [
+                linked.join(".git"),
+                own.join("commondir"),
+                root.join("main/.git/commondir"),
+            ] {
+                assert!(paths.contains(&path), "{}: {paths:?}", path.display());
+            }
         }
     }
 
