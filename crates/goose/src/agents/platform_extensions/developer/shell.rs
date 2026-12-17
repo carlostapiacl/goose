@@ -551,21 +551,13 @@ fn shell_working_dir(working_dir: Option<&std::path::Path>) -> PathBuf {
 
 const SHELL_COVERS: [&str; 1] = ["shell"];
 
-/// Where the launcher can't be used yet, so the setting refuses the shell instead.
-#[cfg(windows)]
-fn launcher_unsupported() -> Option<&'static str> {
-    Some("not supported on Windows yet")
-}
-
 #[cfg(not(windows))]
-fn launcher_unsupported() -> Option<&'static str> {
-    is_flatpak().then_some("not supported inside Flatpak yet")
-}
+const FLATPAK_UNSUPPORTED: &str = "not supported inside Flatpak yet";
 
 async fn shell_plan(working_dir: Option<&std::path::Path>) -> Plan {
-    let unsupported = launcher_unsupported();
-    if let Some(reason) = unsupported.filter(|_| sandbox::requested()) {
-        return Plan::Refuse(Confinement::refused(reason));
+    #[cfg(not(windows))]
+    if is_flatpak() && sandbox::requested() {
+        return Plan::Refuse(Confinement::refused(FLATPAK_UNSUPPORTED));
     }
     let cwd = shell_working_dir(working_dir);
     let probe_cwd = cwd.clone();
@@ -573,14 +565,13 @@ async fn shell_plan(working_dir: Option<&std::path::Path>) -> Plan {
         build_shell_command("exit 0", Some(&probe_cwd), None, Some(&launcher)).await
     })
     .await;
-    // `plan` reads the config again: a launcher that appears after the check above is refused
-    // too, never reported as active (inside Flatpak `build_shell_command` would ignore it).
-    match unsupported {
-        Some(reason) if !matches!(plan, Plan::Unconfined) => {
-            Plan::Refuse(Confinement::refused(reason))
-        }
-        _ => plan,
+    // `plan` reads the config again: a launcher that appears after the check above must not
+    // be reported as active, since the Flatpak branch of `build_shell_command` ignores it.
+    #[cfg(not(windows))]
+    if is_flatpak() && !matches!(plan, Plan::Unconfined) {
+        return Plan::Refuse(Confinement::refused(FLATPAK_UNSUPPORTED));
     }
+    plan
 }
 
 /// Confinement for shell commands run from `working_dir`, for status output (CLI, ACP).
