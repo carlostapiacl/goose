@@ -59,9 +59,9 @@ impl SessionToolConfirmationState {
     }
 
     pub(super) fn register_request(&self, request_id: String, approval_id: Option<String>) {
-        self.confirmations
-            .lock()
-            .expect("tool confirmation state unavailable")
+        let mut confirmations = self.confirmations.lock().unwrap();
+        confirmations.retain(|(id, approval), _| *id != request_id || *approval == approval_id);
+        confirmations
             .entry((request_id, approval_id))
             .or_insert(None);
     }
@@ -178,7 +178,6 @@ impl SessionToolConfirmationState {
     }
 
     pub(super) async fn start_new_turn(&self) {
-        let _submission_guard = self.confirmation_submission_lock.lock().await;
         self.clear_confirmations();
         self.clear_tool_snapshot();
     }
