@@ -3,7 +3,7 @@ name: approval-id
 
 on:
   push:
-    branches: [verify/approval-11739, verify/approval-11739-anulado]
+    branches: [verify/approval-11739, verify/approval-11739-anulado, verify/approval-11739-hoy-anulado]
     paths:
       - 'crates/**'
       - '.github/workflows/approval-id.yml'
@@ -41,7 +41,7 @@ jobs:
       - name: Approval tests
         if: matrix.part == 'focused'
         run: |
-          cargo test --locked --no-fail-fast -p goose --lib -- agent_reply tool_confirmation gateway a_reused_tool_call_id
+          cargo test --locked --no-fail-fast -p goose --lib -- agent_reply tool_confirmation gateway requests_that_share a_new_turn_waits
           cargo test --locked -p oi-kit-provider-types saved_confirmation
       - name: fmt and clippy
         if: matrix.part == 'lint'

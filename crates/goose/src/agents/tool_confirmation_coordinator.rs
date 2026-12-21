@@ -14,19 +14,22 @@ pub(super) enum ConfirmationAnswer {
     StateMachine(Permission),
 }
 
-struct RequestState {
-    approval_id: Option<String>,
-    // None means still unanswered.
-    answer: Option<ConfirmationAnswer>,
+// A tool call ID can come back for another call, so a request is also told apart by its approval
+// ID. Sessions saved before approval IDs have none.
+type RequestKey = (String, Option<String>);
+
+fn request_key(request_id: &str, approval_id: Option<&str>) -> RequestKey {
+    (request_id.to_string(), approval_id.map(str::to_string))
 }
 
 pub(super) struct SessionToolConfirmationState {
     // Held for the lifetime of one Agent::reply stream, including confirmation waits and resumes.
     turn_lock: Arc<Mutex<()>>,
-    // Serializes submit_tool_confirmation so concurrent answers cannot both be accepted.
+    // Serializes submit_tool_confirmation so concurrent answers cannot both be accepted, and so a
+    // new turn cannot start while an answer to the last one is being applied.
     pub(super) confirmation_submission_lock: Mutex<()>,
-    // Tracks requests from the current confirmation pause, by tool call ID.
-    confirmations: StdMutex<HashMap<String, RequestState>>,
+    // Tracks requests from the current confirmation pause. None means still unanswered.
+    confirmations: StdMutex<HashMap<RequestKey, Option<ConfirmationAnswer>>>,
     tool_snapshot: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
     // Wakes wait_for_all_confirmation_answers; confirmations remains the source of truth.
     confirmation_answered: Notify,
@@ -56,44 +59,38 @@ impl SessionToolConfirmationState {
     }
 
     pub(super) fn register_request(&self, request_id: String, approval_id: Option<String>) {
-        let mut confirmations = self
-            .confirmations
-            .lock()
-            .expect("tool confirmation state unavailable");
-        // The same request can be announced twice. Another approval ID is another request.
-        if confirmations
-            .get(&request_id)
-            .is_some_and(|request| request.approval_id == approval_id)
-        {
-            return;
-        }
-        confirmations.insert(
-            request_id,
-            RequestState {
-                approval_id,
-                answer: None,
-            },
-        );
-    }
-
-    pub(super) fn answer(&self, request_id: &str) -> Option<ConfirmationAnswer> {
         self.confirmations
             .lock()
             .expect("tool confirmation state unavailable")
-            .get(request_id)
-            .and_then(|request| request.answer.clone())
+            .entry((request_id, approval_id))
+            .or_insert(None);
     }
 
-    /// Whether an answer carrying `approval_id` is for the request now open under `request_id`.
-    pub(super) fn is_current_request(&self, request_id: &str, approval_id: Option<&str>) -> bool {
+    pub(super) fn answer(
+        &self,
+        request_id: &str,
+        approval_id: Option<&str>,
+    ) -> Option<ConfirmationAnswer> {
         self.confirmations
             .lock()
             .expect("tool confirmation state unavailable")
-            .get(request_id)
-            .is_some_and(|request| request.approval_id.as_deref() == approval_id)
+            .get(&request_key(request_id, approval_id))
+            .and_then(Clone::clone)
     }
 
-    pub(super) fn record_answer(&self, request_id: &str, answer: ConfirmationAnswer) -> Result<()> {
+    pub(super) fn contains_request(&self, request_id: &str, approval_id: Option<&str>) -> bool {
+        self.confirmations
+            .lock()
+            .expect("tool confirmation state unavailable")
+            .contains_key(&request_key(request_id, approval_id))
+    }
+
+    pub(super) fn record_answer(
+        &self,
+        request_id: &str,
+        approval_id: Option<&str>,
+        answer: ConfirmationAnswer,
+    ) -> Result<()> {
         let declined = matches!(
             answer,
             ConfirmationAnswer::StateMachine(
@@ -104,10 +101,7 @@ impl SessionToolConfirmationState {
             .confirmations
             .lock()
             .expect("tool confirmation state unavailable");
-        match confirmations
-            .get_mut(request_id)
-            .map(|request| &mut request.answer)
-        {
+        match confirmations.get_mut(&request_key(request_id, approval_id)) {
             None => return Err(anyhow!("tool confirmation request is no longer active")),
             Some(Some(_)) => return Err(anyhow!("tool confirmation request was already answered")),
             Some(slot @ None) => *slot = Some(answer),
@@ -136,15 +130,13 @@ impl SessionToolConfirmationState {
                     .confirmations
                     .lock()
                     .expect("tool confirmation state unavailable");
-                (!confirmations.is_empty()
-                    && confirmations
-                        .values()
-                        .all(|request| request.answer.is_some()))
-                .then(|| {
-                    confirmations.values().any(|request| {
-                        matches!(request.answer, Some(ConfirmationAnswer::StateMachine(_)))
-                    })
-                })
+                (!confirmations.is_empty() && confirmations.values().all(Option::is_some)).then(
+                    || {
+                        confirmations.values().any(|answer| {
+                            matches!(answer, Some(ConfirmationAnswer::StateMachine(_)))
+                        })
+                    },
+                )
             };
             if let Some(has_state_machine_answer) = completed {
                 return has_state_machine_answer;
@@ -185,7 +177,8 @@ impl SessionToolConfirmationState {
         Arc::clone(&self.tool_snapshot)
     }
 
-    pub(super) fn start_new_turn(&self) {
+    pub(super) async fn start_new_turn(&self) {
+        let _submission_guard = self.confirmation_submission_lock.lock().await;
         self.clear_confirmations();
         self.clear_tool_snapshot();
     }
@@ -295,11 +288,12 @@ mod tests {
         session
             .record_answer(
                 "request-1",
+                None,
                 ConfirmationAnswer::StateMachine(Permission::AllowOnce),
             )
             .unwrap();
         session
-            .record_answer("request-2", ConfirmationAnswer::LiveHandled)
+            .record_answer("request-2", None, ConfirmationAnswer::LiveHandled)
             .unwrap();
 
         let has_state_machine_answer = session
@@ -339,7 +333,7 @@ mod tests {
             ("always-denied", Permission::AlwaysDeny),
             ("cancelled", Permission::Cancel),
         ] {
-            state.record_answer(id, ConfirmationAnswer::StateMachine(permission))?;
+            state.record_answer(id, None, ConfirmationAnswer::StateMachine(permission))?;
             assert!(!tools.has_write_approval(id));
             assert!(tools.has_write_approval("pending"));
         }
@@ -352,43 +346,43 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn interrupted_turn_keeps_pending_requests_until_the_next_turn() {
+    #[tokio::test]
+    async fn interrupted_turn_keeps_pending_requests_until_the_next_turn() {
         let coordinator = ToolConfirmationCoordinator::new();
         let session = coordinator.session("session");
         let guard = session.try_start_turn().unwrap();
         session.register_request("request".to_string(), None);
-        assert!(session.is_current_request("request", None));
+        assert!(session.contains_request("request", None));
 
         drop(guard);
 
-        assert!(session.is_current_request("request", None));
+        assert!(session.contains_request("request", None));
         let next_turn = session.try_start_turn().unwrap();
-        session.start_new_turn();
-        assert!(!session.is_current_request("request", None));
-        assert!(session.answer("request").is_none());
+        session.start_new_turn().await;
+        assert!(!session.contains_request("request", None));
+        assert!(session.answer("request", None).is_none());
         drop(next_turn);
     }
 
-    #[test]
-    fn a_reused_tool_call_id_opens_a_new_request() {
+    #[tokio::test]
+    async fn requests_that_share_a_tool_call_id_are_answered_separately() {
         let state = SessionToolConfirmationState::new();
+        let answer = ConfirmationAnswer::StateMachine(Permission::AllowOnce);
         state.register_request("call".to_string(), Some("first".to_string()));
-        state
-            .record_answer(
-                "call",
-                ConfirmationAnswer::StateMachine(Permission::AllowOnce),
-            )
-            .unwrap();
-        state.register_request("call".to_string(), Some("first".to_string()));
-        assert!(state.answer("call").is_some());
-
         state.register_request("call".to_string(), Some("second".to_string()));
 
-        assert!(state.answer("call").is_none());
-        assert!(state.is_current_request("call", Some("second")));
-        assert!(!state.is_current_request("call", Some("first")));
-        assert!(!state.is_current_request("call", None));
+        state
+            .record_answer("call", Some("first"), answer.clone())
+            .unwrap();
+        assert!(state.answer("call", Some("second")).is_none());
+        assert!(!state.contains_request("call", None));
+        state.record_answer("call", Some("second"), answer).unwrap();
+
+        // Requests made during inference are announced again once they are saved.
+        for approval_id in ["first", "second"] {
+            state.register_request("call".to_string(), Some(approval_id.to_string()));
+            assert!(state.answer("call", Some(approval_id)).is_some());
+        }
     }
 
     #[test]
@@ -400,6 +394,7 @@ mod tests {
         session
             .record_answer(
                 "request",
+                None,
                 ConfirmationAnswer::StateMachine(Permission::AllowOnce),
             )
             .unwrap();
@@ -407,11 +402,12 @@ mod tests {
         assert!(session
             .record_answer(
                 "request",
+                None,
                 ConfirmationAnswer::StateMachine(Permission::DenyOnce),
             )
             .is_err());
         assert_eq!(
-            session.answer("request"),
+            session.answer("request", None),
             Some(ConfirmationAnswer::StateMachine(Permission::AllowOnce))
         );
     }
