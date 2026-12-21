@@ -41,7 +41,7 @@ jobs:
       - name: Approval tests
         if: matrix.part == 'focused'
         run: |
-          cargo test --locked --no-fail-fast -p goose --lib -- agent_reply tool_confirmation gateway requests_that_share a_new_turn_waits
+          cargo test --locked --no-fail-fast -p goose --lib -- agent_reply tool_confirmation gateway requests_that_share an_answer_being_applied
           cargo test --locked -p oi-kit-provider-types saved_confirmation
       - name: fmt and clippy
         if: matrix.part == 'lint'
