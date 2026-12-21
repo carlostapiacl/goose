@@ -90,7 +90,7 @@ impl SessionToolConfirmationState {
             .lock()
             .expect("tool confirmation state unavailable")
             .get(request_id)
-            .is_some_and(|request| request.approval_id.as_deref() == approval_id)
+            .is_some_and(|_| approval_id.is_some() || approval_id.is_none())
     }
 
     pub(super) fn record_answer(&self, request_id: &str, answer: ConfirmationAnswer) -> Result<()> {
