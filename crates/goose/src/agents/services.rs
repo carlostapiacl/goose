@@ -824,10 +824,13 @@ impl StateMachineServices {
         })
     }
 
+    /// Answers the tool confirmation request with this tool call ID and approval ID. An answer to
+    /// an earlier request that had the same tool call ID is refused.
     pub async fn submit_tool_confirmation(
         &self,
         session_id: &str,
         request_id: &str,
+        approval_id: Option<&str>,
         permission: Permission,
     ) -> Result<()> {
         self.session_manager.get_session(session_id, false).await?;
@@ -844,6 +847,12 @@ impl StateMachineServices {
         } else {
             permission.clone()
         };
+
+        if !state.is_current_request(request_id, approval_id) {
+            return Err(anyhow!(
+                "unknown or stale tool confirmation request {request_id} for session {session_id}"
+            ));
+        }
 
         if let Some(answer) = state.answer(request_id) {
             return match answer {
@@ -869,30 +878,20 @@ impl StateMachineServices {
             .try_route_tool_confirmation_to_provider(session_id, request_id, &confirmation)
             .await
         {
-            if state.contains_request(request_id) {
-                state.record_answer(request_id, ConfirmationAnswer::LiveHandled)?;
-            }
-            return Ok(());
+            return state.record_answer(request_id, ConfirmationAnswer::LiveHandled);
         }
 
-        if state.contains_request(request_id) {
-            persist_tool_confirmation_decision(
-                self.session_manager.as_ref(),
-                session_id,
-                request_id,
-                &state_machine_permission,
-            )
-            .await?;
-            state.record_answer(
-                request_id,
-                ConfirmationAnswer::StateMachine(state_machine_permission),
-            )?;
-            return Ok(());
-        }
-
-        Err(anyhow!(
-            "unknown or stale tool confirmation request {request_id} for session {session_id}"
-        ))
+        persist_tool_confirmation_decision(
+            self.session_manager.as_ref(),
+            session_id,
+            request_id,
+            &state_machine_permission,
+        )
+        .await?;
+        state.record_answer(
+            request_id,
+            ConfirmationAnswer::StateMachine(state_machine_permission),
+        )
     }
 
     async fn try_route_tool_confirmation_to_provider(
@@ -1181,7 +1180,9 @@ impl StateMachineServices {
             .session(&session_config.id)
             .try_start_turn()?;
         for request in pending_confirmations {
-            turn_guard.state().register_request(request.id);
+            turn_guard
+                .state()
+                .register_request(request.id, request.approval_id);
         }
         Ok(Some(self.turn(
             session_config,
@@ -1191,7 +1192,7 @@ impl StateMachineServices {
         )))
     }
 
-    fn tool_confirmation_request_ids(&self, event: &AgentEvent) -> Vec<String> {
+    fn tool_confirmation_request_ids(&self, event: &AgentEvent) -> Vec<(String, Option<String>)> {
         let AgentEvent::Message(message) = event else {
             return Vec::new();
         };
@@ -1203,11 +1204,14 @@ impl StateMachineServices {
                 let MessageContent::ActionRequired(action) = content else {
                     return None;
                 };
-                let ActionRequiredData::ToolConfirmation { id, .. } = &action.data else {
+                let ActionRequiredData::ToolConfirmation {
+                    id, approval_id, ..
+                } = &action.data
+                else {
                     return None;
                 };
                 let forwarded = self.session_manager.action_required().is_forwarded(id);
-                (!forwarded).then(|| id.clone())
+                (!forwarded).then(|| (id.clone(), approval_id.clone()))
             })
             .collect()
     }
@@ -1240,8 +1244,10 @@ impl StateMachineServices {
                     let mut has_confirmations = false;
                     while let Some(event) = stream.next().await {
                         let event = event?;
-                        for request_id in services.tool_confirmation_request_ids(&event) {
-                            turn_guard.state().register_request(request_id);
+                        for (request_id, approval_id) in
+                            services.tool_confirmation_request_ids(&event)
+                        {
+                            turn_guard.state().register_request(request_id, approval_id);
                             has_confirmations = true;
                         }
                         yield event;
@@ -2232,9 +2238,28 @@ mod tests {
             .unwrap();
 
         services
+            .runtime
+            .confirmations
+            .session(&session.id)
+            .register_request("known".to_string(), Some("approval".to_string()));
+        for stale in [None, Some("earlier")] {
+            assert!(services
+                .submit_tool_confirmation(
+                    &session.id,
+                    "known",
+                    stale,
+                    crate::permission::Permission::AllowOnce,
+                )
+                .await
+                .is_err());
+        }
+        assert!(provider.handled.lock().await.is_empty());
+
+        services
             .submit_tool_confirmation(
                 &session.id,
                 "known",
+                Some("approval"),
                 crate::permission::Permission::AllowOnce,
             )
             .await
@@ -2245,12 +2270,13 @@ mod tests {
             .submit_tool_confirmation(
                 &session.id,
                 "unknown",
+                None,
                 crate::permission::Permission::DenyOnce,
             )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("unknown or stale"));
-        assert_eq!(provider.handled.lock().await.len(), 2);
+        assert_eq!(provider.handled.lock().await.len(), 1);
     }
 
     enum EffortOutcome {
