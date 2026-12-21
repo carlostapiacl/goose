@@ -27,7 +27,9 @@ use crate::config::permission::PermissionManager;
 use crate::config::GooseMode;
 use crate::conversation::message::{ActionRequired, ActionRequiredData, Message, MessageContent};
 use crate::permission::Permission;
-use crate::providers::base::Provider;
+use crate::permission::PermissionConfirmation;
+use crate::providers::base::{MessageStream, PermissionRouting, Provider, ProviderUsage, Usage};
+use crate::providers::errors::ProviderError;
 use crate::session::{SessionManager, SessionType};
 use oi_kit_agent::mcp::client::McpClientTrait;
 use oi_kit_providers::model::ModelConfig;
@@ -555,6 +557,110 @@ async fn a_late_answer_does_not_reach_a_call_that_reuses_the_id(late: Permission
         .await?;
     tokio::time::timeout(Duration::from_secs(5), stream_messages(stream)).await??;
     assert_eq!(calculator.total(), 10);
+    Ok(())
+}
+
+/// Asks for two approvals under one tool call ID in a single response, as an ACP agent can.
+#[derive(Debug, Default)]
+struct RepeatedIdProvider {
+    pending: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Permission>>>>,
+    answers: Arc<tokio::sync::Mutex<Vec<Permission>>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for RepeatedIdProvider {
+    fn get_name(&self) -> &str {
+        "repeated-id"
+    }
+
+    fn permission_routing(&self) -> PermissionRouting {
+        PermissionRouting::ActionRequired
+    }
+
+    async fn handle_permission_confirmation(
+        &self,
+        _request_id: &str,
+        confirmation: &PermissionConfirmation,
+    ) -> bool {
+        match self.pending.lock().await.take() {
+            Some(pending) => pending.send(confirmation.permission.clone()).is_ok(),
+            None => false,
+        }
+    }
+
+    async fn stream(
+        &self,
+        _model_config: &ModelConfig,
+        _system: &str,
+        _messages: &[Message],
+        _tools: &[rmcp::model::Tool],
+    ) -> Result<MessageStream, ProviderError> {
+        let pending = Arc::clone(&self.pending);
+        let answers = Arc::clone(&self.answers);
+        Ok(Box::pin(async_stream::try_stream! {
+            for _ in 0..2 {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                *pending.lock().await = Some(tx);
+                let request = Message::assistant().with_action_required(
+                    "call",
+                    "tool".to_string(),
+                    Default::default(),
+                    None,
+                );
+                yield (Some(request), None);
+                answers.lock().await.push(rx.await.unwrap_or(Permission::Cancel));
+            }
+            yield (Some(Message::assistant().with_text("done")), None);
+            yield (None, Some(ProviderUsage::new("model".to_string(), Usage::default())));
+        }))
+    }
+}
+
+#[tokio::test]
+async fn a_turn_ends_after_two_answers_under_one_tool_call_id() -> Result<()> {
+    let (services, _api, session_id, _temp_dir) = agent_with_dummy_api().await?;
+    let provider = Arc::new(RepeatedIdProvider::default());
+    services
+        .update_provider(provider.clone(), ModelConfig::new("model"), &session_id)
+        .await?;
+    let session_config = SessionConfig {
+        id: session_id.clone(),
+        schedule_id: None,
+        max_turns: Some(2),
+    };
+    let mut stream = services
+        .reply(Message::user().with_text("go"), session_config, None)
+        .await?;
+
+    let mut permissions = vec![Permission::DenyOnce, Permission::AllowOnce];
+    let mut answered = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            let AgentEvent::Message(message) = event? else {
+                continue;
+            };
+            for request in confirmation_ids(std::slice::from_ref(&message)) {
+                // Saving the response announces its requests again.
+                if answered.contains(&request) {
+                    continue;
+                }
+                let (id, approval_id) = &request;
+                let permission = permissions.pop().expect("only two requests");
+                services
+                    .submit_tool_confirmation(&session_id, id, approval_id.as_deref(), permission)
+                    .await?;
+                answered.push(request);
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+
+    assert_eq!(answered.len(), 2);
+    assert_eq!(
+        *provider.answers.lock().await,
+        [Permission::AllowOnce, Permission::DenyOnce]
+    );
     Ok(())
 }
 
