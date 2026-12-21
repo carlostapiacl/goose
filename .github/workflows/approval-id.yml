@@ -1,0 +1,54 @@
+# Verification for aaif-goose/goose#11739, on this fork only. Not part of any upstream PR.
+name: approval-id
+
+on:
+  push:
+    branches: [verify/approval-11739, verify/approval-11739-anulado]
+    paths:
+      - 'crates/**'
+      - '.github/workflows/approval-id.yml'
+
+concurrency:
+  group: approval-id-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    if: github.repository == 'carlostapiacl/goose'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [focused, lint, suite]
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: "8388608"
+      GOOSE_DISABLE_KEYRING: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: upstream-rust-ci-${{ matrix.part }}
+      - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libxcb1-dev
+      - name: Approval tests
+        if: matrix.part == 'focused'
+        run: |
+          cargo test --locked --no-fail-fast -p goose --lib -- agent_reply tool_confirmation gateway a_reused_tool_call_id
+          cargo test --locked -p oi-kit-provider-types saved_confirmation
+      - name: fmt and clippy
+        if: matrix.part == 'lint'
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets --keep-going -- -D warnings
+      - name: Workspace tests
+        if: matrix.part == 'suite' && !endsWith(github.ref, 'anulado')
+        working-directory: crates
+        run: cargo test --locked --no-fail-fast
