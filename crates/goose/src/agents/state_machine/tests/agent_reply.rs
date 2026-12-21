@@ -29,9 +29,9 @@ use crate::conversation::message::{ActionRequired, ActionRequiredData, Message, 
 use crate::permission::Permission;
 use crate::permission::PermissionConfirmation;
 use crate::providers::base::{MessageStream, PermissionRouting, Provider, ProviderUsage, Usage};
-use crate::providers::errors::ProviderError;
 use crate::session::{SessionManager, SessionType};
 use oi_kit_agent::mcp::client::McpClientTrait;
+use oi_kit_providers::errors::ProviderError;
 use oi_kit_providers::model::ModelConfig;
 use test_case::test_case;
 
@@ -608,7 +608,8 @@ impl Provider for RepeatedIdProvider {
                     None,
                 );
                 yield (Some(request), None);
-                answers.lock().await.push(rx.await.unwrap_or(Permission::Cancel));
+                let answer = rx.await.unwrap_or(Permission::Cancel);
+                answers.lock().await.push(answer);
             }
             yield (Some(Message::assistant().with_text("done")), None);
             yield (None, Some(ProviderUsage::new("model".to_string(), Usage::default())));
