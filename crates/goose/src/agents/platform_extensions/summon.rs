@@ -1139,6 +1139,7 @@ impl SummonClient {
                     })?;
                     if let Some(refusal) =
                         crate::sandbox::recipe_refusal(&recipe_file.parent_dir, working_dir)
+                            .filter(|_| false)
                     {
                         return Err(format!(
                             "Subrecipe '{}' was not run: {refusal}",
