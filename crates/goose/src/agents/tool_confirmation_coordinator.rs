@@ -25,8 +25,8 @@ fn request_key(request_id: &str, approval_id: Option<&str>) -> RequestKey {
 pub(super) struct SessionToolConfirmationState {
     // Held for the lifetime of one Agent::reply stream, including confirmation waits and resumes.
     turn_lock: Arc<Mutex<()>>,
-    // Serializes submit_tool_confirmation so concurrent answers cannot both be accepted, and so
-    // requests are not discarded while an answer to one of them is being applied.
+    // Serializes submit_tool_confirmation so concurrent answers cannot both be accepted, and so a
+    // new turn cannot start while an answer to the last one is being applied.
     pub(super) confirmation_submission_lock: Mutex<()>,
     // Tracks requests from the current confirmation pause. None means still unanswered.
     confirmations: StdMutex<HashMap<RequestKey, Option<ConfirmationAnswer>>>,
@@ -177,14 +177,9 @@ impl SessionToolConfirmationState {
         Arc::clone(&self.tool_snapshot)
     }
 
-    /// Refuses later answers to the requests made so far, once any answer being applied is done.
-    pub(super) async fn discard_requests(&self) {
+    pub(super) async fn start_new_turn(&self) {
         let _submission_guard = self.confirmation_submission_lock.lock().await;
         self.clear_confirmations();
-    }
-
-    pub(super) async fn start_new_turn(&self) {
-        self.discard_requests().await;
         self.clear_tool_snapshot();
     }
 

@@ -746,11 +746,6 @@ impl StateMachineServices {
     }
 
     async fn release(&self, session_id: &str) {
-        self.runtime
-            .confirmations
-            .session(session_id)
-            .discard_requests()
-            .await;
         self.runtime.forget(session_id);
         self.session_manager
             .action_required()
@@ -2289,10 +2284,8 @@ mod tests {
         assert_eq!(provider.handled.lock().await.len(), 1);
     }
 
-    #[test_case::test_case(false; "before a new turn")]
-    #[test_case::test_case(true; "before the session is released")]
     #[tokio::test]
-    async fn an_answer_being_applied_finishes_first(release: bool) {
+    async fn a_new_turn_waits_for_the_answer_being_applied() {
         let (services, session, _data_dir) = tracing_test_agent_and_session().await;
         let provider = Arc::new(ActionRequiredProvider::new());
         services
@@ -2323,18 +2316,12 @@ mod tests {
             } => {}
         }
 
-        let mut next = Box::pin(async {
-            if release {
-                services.release_session(&session.id).await;
-            } else {
-                state.start_new_turn().await;
-            }
-        });
-        assert!(futures::poll!(&mut next).is_pending());
+        let mut next_turn = Box::pin(state.start_new_turn());
+        assert!(futures::poll!(&mut next_turn).is_pending());
 
         drop(gate);
         answer.await.unwrap();
-        next.await;
+        next_turn.await;
         assert!(!state.contains_request("known", Some("first")));
     }
 
