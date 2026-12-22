@@ -1,0 +1,70 @@
+# Verification for aaif-goose/goose#14341, on this fork only. Not part of any upstream PR.
+name: sandbox-codex3
+
+on:
+  push:
+    branches: [verify/sandbox-12805-5]
+
+concurrency:
+  group: sandbox-codex3-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    if: github.repository == 'carlostapiacl/goose'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [focused, without-fix, without-retention, lint, suite]
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: "8388608"
+      GOOSE_DISABLE_KEYRING: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: upstream-rust-ci-${{ matrix.part }}
+      - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libxcb1-dev
+      - name: With the fix
+        if: matrix.part == 'focused'
+        run: |
+          cargo test --locked --no-fail-fast -p goose --test developer_sandbox_command --test schedule_sandbox --test schedule_tool_security
+          cargo test --locked --no-fail-fast -p goose --lib -- sandbox:: summon schedul hooks:: recipe
+      - name: Without the fix, the new cases fail
+        if: matrix.part == 'without-fix'
+        run: |
+          git fetch -q --depth 1 origin cb358a03186e2694887c8c2b33667790fe41d2d6
+          git checkout FETCH_HEAD -- crates/goose/src
+          cargo test --locked -p goose --test developer_sandbox_command --test schedule_sandbox --no-run
+          for t in developer_sandbox_command schedule_sandbox; do
+            if cargo test --locked -p goose --test $t > $t.log 2>&1; then echo "$t passed without the fix"; exit 1; fi
+            grep -E 'panicked|test result' -A3 $t.log
+            grep -q 'test result: FAILED' $t.log
+          done
+      - name: Without the retention, the launcher case fails
+        if: matrix.part == 'without-retention'
+        run: |
+          sed -i 's|^    let dirs: Vec<PathBuf> = std::iter::once|    loaded.launcher_files.clear();\n&|' crates/goose/src/sandbox/paths.rs
+          git diff --exit-code --quiet && exit 1
+          if cargo test --locked -p goose --lib -- a_parents_launcher_files > r.log 2>&1; then cat r.log; exit 1; fi
+          grep -E 'panicked|test result' -A3 r.log
+          grep -q 'test result: FAILED' r.log
+      - name: fmt and clippy
+        if: matrix.part == 'lint'
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets --keep-going -- -D warnings
+      - name: Workspace tests
+        if: matrix.part == 'suite'
+        working-directory: crates
+        run: cargo test --locked --no-fail-fast
