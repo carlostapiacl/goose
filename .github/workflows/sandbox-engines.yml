@@ -129,8 +129,10 @@ jobs:
             grep -q 'test result: FAILED' r.log
             git checkout -- crates
           }
-          sed -i 's/if script == Some(index) && path.is_file() {/if false \&\& script == Some(index) \&\& path.is_file() {/' crates/goose/src/sandbox/paths.rs
+          sed -i 's/format!("x{}", uuid::Uuid::new_v4().simple())/"x".to_string()/' crates/goose/src/recipe/build_recipe/mod.rs
           expect_failure --test developer_sandbox_command
+          sed -i 's/if at.is_dir() \&\& !at.starts_with/if false \&\& !at.starts_with/' crates/goose/src/sandbox/paths.rs
+          expect_failure --lib links_out_of_a_plugin
 
   upstream-rust-ci:
     if: github.repository == 'carlostapiacl/goose'
