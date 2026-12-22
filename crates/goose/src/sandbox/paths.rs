@@ -188,10 +188,13 @@ fn protected_entries(config: &SandboxConfig, cwd: &Path) -> Vec<(PathBuf, PathBu
     // a delegate's isn't its parent's: those of every directory so far stay protected.
     let mut loaded = loaded();
     note(&mut loaded.launcher_cwds, cwd);
+    let workspace = resolved(cwd);
     paths.extend(launcher_files(config, cwd));
     for dir in loaded.launcher_cwds.iter().chain(&loaded.roots) {
         if dir.is_dir() {
-            paths.extend(launcher_files(config, dir));
+            // Not a directory this session works in: its workspace stays writable.
+            let files = launcher_files(config, dir).into_iter();
+            paths.extend(files.filter(|path| !workspace.starts_with(resolved(path))));
         }
     }
     drop(loaded);
@@ -480,6 +483,8 @@ mod tests {
             paths.contains(&tools),
             "with the modules it imports: {paths:?}"
         );
+        let elsewhere = tempfile::tempdir().unwrap();
+        protected_paths(&interpreted, elsewhere.path());
         let inside = protected_paths(&interpreted, &tools.join("work"));
         assert!(inside.contains(&PathBuf::from(&adapter)), "{inside:?}");
         assert!(!inside.contains(&tools), "{inside:?}");
