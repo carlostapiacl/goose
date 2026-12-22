@@ -129,8 +129,9 @@ jobs:
             grep -q 'test result: FAILED' r.log
             git checkout -- crates
           }
-          sed -i 's/delegate_dir_refusal(&dir, &session.working_dir)/delegate_dir_refusal(\&session.working_dir, \&session.working_dir)/' crates/goose/src/agents/platform_extensions/summon.rs
-          git diff
+          sed -i 's/script == Some(index) && is_program_dir/false \&\& script == Some(index) \&\& is_program_dir/' crates/goose/src/sandbox/paths.rs
+          expect_failure --test developer_sandbox_command
+          sed -i 's/for target in links_out_of(dir) {/for target in links_out_of(dir).into_iter().take(0) {/' crates/goose/src/sandbox/paths.rs
           expect_failure --test developer_sandbox_command
 
   upstream-rust-ci:
