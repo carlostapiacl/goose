@@ -87,7 +87,9 @@ jobs:
       - name: Contract and ACP reporting (fake launchers)
         env:
           GOOSE_DISABLE_KEYRING: "1"
-        run: cargo test -p goose --test developer_sandbox_command --test acp_sandbox_command_test
+        run: |
+          cargo test -p goose --test developer_sandbox_command --test acp_sandbox_command_test
+          cargo test -p goose --features scheduler --test schedule_sandbox
       - name: File tool tests as root
         if: runner.os == 'Linux'
         run: |
@@ -116,13 +118,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libxcb1-dev
-      - name: Without the fix, a broken symlink counts as absent
+      - name: Without each fix, its case fails
+        env:
+          GOOSE_DISABLE_KEYRING: "1"
         run: |
-          sed -i 's/match Self::is_absent(path) {/match path.try_exists().map(|found| !found) {/' crates/goose/src/config/base.rs
-          git diff --quiet && exit 1
-          if cargo test --locked -p goose --lib -- a_config_behind_a_broken_symlink > r.log 2>&1; then cat r.log; exit 1; fi
-          grep -E 'panicked|left:|right:|test result' r.log
-          grep -q 'test result: FAILED' r.log
+          expect_failure() {
+            git diff --quiet && exit 1
+            if cargo test --locked -p goose "$@" > r.log 2>&1; then cat r.log; exit 1; fi
+            grep -E 'panicked|left:|right:|test result|^error' r.log
+            grep -q 'test result: FAILED' r.log
+            git checkout -- crates
+          }
+          sed -i 's/match self.trusted_dir(&ctx.session_id).await {/match self.trusted_dir(\&ctx.session_id).await.map(|own| ctx.working_dir.clone().unwrap_or(own)) {/' crates/goose/src/agents/platform_extensions/scheduler.rs
+          expect_failure --features scheduler --test schedule_sandbox
+          sed -i 's/unique_resolved(session_paths(cwd))/unique_resolved(base_paths(cwd))/' crates/goose/src/sandbox/paths.rs
+          expect_failure --features scheduler --test schedule_sandbox
+          sed -i 's/(path.is_file() || missing())/(path.is_file() || (false \&\& missing()))/' crates/goose/src/sandbox/paths.rs
+          expect_failure --test developer_sandbox_command
 
   upstream-rust-ci:
     if: github.repository == 'carlostapiacl/goose'
