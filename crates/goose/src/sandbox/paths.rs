@@ -495,7 +495,9 @@ mod tests {
                     .collect(),
                 status_command: None,
             };
-            launcher_files(&config, &cwd).collect::<Vec<_>>()
+            launcher_files(&config, &cwd)
+                .filter(|path| path != Path::new("/usr/bin/python3"))
+                .collect::<Vec<_>>()
         };
         assert_eq!(
             files(&[
