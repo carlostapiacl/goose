@@ -108,6 +108,22 @@ jobs:
           cargo test -p goose --lib config::base::
           cargo test -p goose-cli --lib session::
 
+  without-fix:
+    if: github.repository == 'carlostapiacl/goose'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libxcb1-dev
+      - name: Without the fix, a broken symlink counts as absent
+        run: |
+          sed -i 's/match Self::is_absent(path) {/match path.try_exists().map(|found| !found) {/' crates/goose/src/config/base.rs
+          git diff --quiet && exit 1
+          if cargo test --locked -p goose --lib -- a_config_behind_a_broken_symlink > r.log 2>&1; then cat r.log; exit 1; fi
+          grep -E 'panicked|left:|right:|test result' r.log
+          grep -q 'test result: FAILED' r.log
+
   upstream-rust-ci:
     if: github.repository == 'carlostapiacl/goose'
     runs-on: ubuntu-24.04
