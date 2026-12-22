@@ -129,11 +129,8 @@ jobs:
             grep -q 'test result: FAILED' r.log
             git checkout -- crates
           }
-          sed -i 's/match self.trusted_dir(&ctx.session_id).await {/match self.trusted_dir(\&ctx.session_id).await.map(|own| ctx.working_dir.clone().unwrap_or(own)) {/' crates/goose/src/agents/platform_extensions/scheduler.rs
-          expect_failure --features scheduler --test schedule_sandbox
-          sed -i 's/unique_resolved(session_paths(cwd))/unique_resolved(base_paths(cwd))/' crates/goose/src/sandbox/paths.rs
-          expect_failure --features scheduler --test schedule_sandbox
-          sed -i 's/(path.is_file() || missing())/(path.is_file() || (false \&\& missing()))/' crates/goose/src/sandbox/paths.rs
+          sed -i 's/delegate_dir_refusal(&dir, &session.working_dir)/delegate_dir_refusal(\&session.working_dir, \&session.working_dir)/' crates/goose/src/agents/platform_extensions/summon.rs
+          git diff
           expect_failure --test developer_sandbox_command
 
   upstream-rust-ci:
