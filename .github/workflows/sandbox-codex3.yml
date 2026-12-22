@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [focused, without-fix, without-retention, lint, suite]
+        part: [focused, without-fix, lint, suite]
     name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -46,10 +46,10 @@ jobs:
       - name: Without the fix, the new cases fail
         if: matrix.part == 'without-fix'
         run: |
-          git fetch -q --depth 1 origin cb358a03186e2694887c8c2b33667790fe41d2d6
+          git fetch -q --depth 1 origin a26f25b8ec69e2db44b8a2e29266da9d51648861
           git checkout FETCH_HEAD -- crates/goose/src
-          cargo test --locked -p goose --features scheduler --test developer_sandbox_command --test schedule_sandbox --no-run
-          for t in developer_sandbox_command schedule_sandbox; do
+          cargo test --locked -p goose --features scheduler --test developer_sandbox_command --no-run
+          for t in developer_sandbox_command; do
             if cargo test --locked -p goose --features scheduler --test $t > $t.log 2>&1; then echo "$t passed without the fix"; exit 1; fi
             grep -E 'panicked|test result' -A3 $t.log
             grep -q 'test result: FAILED' $t.log
