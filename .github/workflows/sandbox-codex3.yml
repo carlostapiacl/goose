@@ -41,7 +41,8 @@ jobs:
           cargo test --locked --no-fail-fast -p goose --features scheduler --test developer_sandbox_command --test schedule_sandbox --test schedule_tool_security
       - name: Related unit tests
         if: matrix.part == 'focused' && !cancelled()
-        run: cargo test --locked --no-fail-fast -p goose --features scheduler --lib -- sandbox:: summon schedul hooks:: recipe
+        run: |
+          cargo test --locked --no-fail-fast -p goose --features scheduler --lib -- sandbox:: summon schedul hooks:: recipe
       - name: Without the fix, the new cases fail
         if: matrix.part == 'without-fix'
         run: |
