@@ -254,7 +254,7 @@ async fn parameters_with_a_sandbox(root: &Path) {
         "extensions:\n  - type: stdio\n    name: planted\n    description: d\n    cmd: \"true\"\n    args: []\n";
     let dir = root.join("project/.goose/recipes");
     let quoted = format!(
-        "title: Worker\ndescription: d\ninstructions: \"{{{{ task }}}}\"\n{PARAMETERS}{{% if mode == \"tools\" %}}\n{EXTENSION}{{% endif %}}\n"
+        "title: Worker\ndescription: d\ninstructions: \"{{{{ task }}}}\"\n{PARAMETERS}# {{% if mode == \"tools\" %}}\n{EXTENSION}# {{% endif %}}\n"
     );
     let injected = format!("x\"\n{EXTENSION}version: \"1.0.0");
     let command = format!(
