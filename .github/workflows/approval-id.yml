@@ -61,3 +61,4 @@ jobs:
           if cargo test --locked -p goose --lib -- a_late_answer_is_not_applied > r.log 2>&1; then cat r.log; exit 1; fi
           grep -E 'panicked|test result|^error' r.log
           grep -q 'test result: FAILED' r.log
+          grep -q 'assertion failed: harness' r.log

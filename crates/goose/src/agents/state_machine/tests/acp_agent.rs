@@ -141,9 +141,17 @@ impl Harness {
     }
 
     async fn start(&self, text: &str) -> Result<Turn<'_>> {
+        self.start_with(text, None).await
+    }
+
+    async fn start_with(&self, text: &str, cancel: Option<CancellationToken>) -> Result<Turn<'_>> {
         let turn = self
             .services
-            .reply(Message::user().with_text(text), self.session_config(), None)
+            .reply(
+                Message::user().with_text(text),
+                self.session_config(),
+                cancel,
+            )
             .await?;
         Ok(turn.inspect(|event| self.note_cards(event)).boxed())
     }
@@ -706,10 +714,13 @@ async fn a_late_answer_is_not_applied_to_a_later_card_for_the_same_call_id() -> 
     })
     .await?;
 
-    let mut first = harness.start("one").await?;
+    let cancel = CancellationToken::new();
+    let mut first = harness.start_with("one", Some(cancel.clone())).await?;
     assert_eq!(next(&mut first).await, "card for build");
     let late = harness.approval("build");
     assert!(late.is_some());
+    cancel.cancel();
+    rest(&mut first).await;
     drop(first);
     harness.mock.wait_for("session/request_permission", 1).await;
 
