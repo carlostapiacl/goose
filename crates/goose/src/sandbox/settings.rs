@@ -2,7 +2,7 @@
 
 use std::path::{Component, Path};
 
-use super::paths::{passes_through, resolved};
+use super::paths::passes_through;
 use super::{
     CWD_PLACEHOLDER, READONLY_FLAG_PLACEHOLDER, SANDBOX_COMMAND_KEY, SANDBOX_CWD_ENV,
     SANDBOX_STATUS_COMMAND_KEY,
@@ -28,8 +28,8 @@ impl SandboxConfig {
             if let Some(arg) = argv.iter().find(|arg| names_part_of(arg, cwd)) {
                 return Err(format!(
                     "{key}: {arg} names something inside the working directory {}, which a \
-                     command could change; keep the launcher and its files outside it, or start \
-                     the session in another directory",
+                     command could change. Keep the launcher and its files outside it, start the \
+                     session in another directory, or put the arguments in a launcher script",
                     cwd.display()
                 ));
             }
@@ -38,23 +38,15 @@ impl SandboxConfig {
     }
 }
 
-/// Any mention counts, whatever the launcher does with it: goose can't tell a file it runs from
-/// one it only restricts.
+/// Exact for a whole argument or the value of a `--flag=value`. A path inside a longer argument
+/// isn't looked for: the documentation leaves that to whoever writes the command.
 fn names_part_of(arg: &str, cwd: &Path) -> bool {
-    let below_cwd = |cwd: &Path| {
-        let mut below = cwd.as_os_str().to_string_lossy().into_owned();
-        below.push(std::path::MAIN_SEPARATOR);
-        arg.contains(&below)
-    };
-    if below_cwd(cwd) || below_cwd(&resolved(cwd)) {
-        return true;
-    }
     let path = Path::new(argument_value(arg));
     if path.is_absolute() {
         passes_through(path, cwd)
     } else {
         // The launcher runs in the working directory, so `sh run` finds `run` there.
-        path.components().next().is_some() && std::fs::symlink_metadata(cwd.join(path)).is_ok()
+        cwd.join(path).is_file()
     }
 }
 
@@ -145,12 +137,11 @@ fn check_arguments(key: &str, argv: Vec<String>) -> Result<Vec<String>, String> 
             .next()
             .is_some_and(|first| matches!(first, Component::CurDir | Component::ParentDir))
     };
+    // `{cwd}/x`, `{cwd}-x`; not `{cwd}`, `{cwd}:/work` or a quoted `"{cwd}"`.
     let below_cwd = |arg: &str| {
-        arg.split(CWD_PLACEHOLDER).skip(1).any(|rest| {
-            rest.starts_with(|c: char| {
-                std::path::is_separator(c) || c.is_alphanumeric() || "._-".contains(c)
-            })
-        })
+        arg.split(CWD_PLACEHOLDER)
+            .skip(1)
+            .any(|rest| !rest.is_empty() && !rest.starts_with([':', ',', ';', '"', '\'', ')', ' ']))
     };
     match argv.iter().find(|arg| relative(arg) || below_cwd(arg)) {
         Some(arg) => Err(format!(
@@ -212,6 +203,7 @@ mod tests {
             "--config={cwd}/policy.json",
             "{cwd}/../adapter.mjs",
             "{cwd}-policy.json",
+            "{cwd}+policy.json",
             "./run",
             "../adapter.mjs",
             "--config=../policy.json",
@@ -261,9 +253,6 @@ mod tests {
             "adapter.mjs".into(),
             "tools/adapter.mjs".into(),
             "run".into(),
-            format!("-f{}", text(work.join("policy.json"))),
-            format!("exec {} \"$@\"", text(work.join("tools/box"))),
-            format!("PATH={}:/usr/bin", text(work.join("bin"))),
         ] {
             assert!(!usable(vec![node(), arg.clone()], None), "{arg}");
             assert!(
@@ -274,6 +263,9 @@ mod tests {
         assert!(!usable(vec![text(work.join("box"))], None));
         for arg in [
             "exec".into(),
+            // A subcommand, though the directory has a subdirectory with that name.
+            "tools".into(),
+            text(root.join("opt/work/bin/box")),
             "elsewhere.mjs".into(),
             "{cwd}".into(),
             "--".into(),
