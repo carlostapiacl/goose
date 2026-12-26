@@ -41,6 +41,7 @@ jobs:
       - name: Approval tests
         if: matrix.part == 'focused'
         run: |
+          set +e; bad=0; trap "exit \$bad" EXIT; trap "bad=1" ERR
           cargo test --locked --no-fail-fast -p goose --lib -- agent_reply tool_confirmation gateway requests_that_share a_new_turn_waits acp_agent
           cargo test --locked -p oi-kit-acp --features test-support
           cargo test --locked -p oi-kit-provider-types saved_confirmation
@@ -69,4 +70,4 @@ jobs:
           sed -i 's/|request| request.approval_id == approval_id/|request| request.approval_id == approval_id || true/' crates/oi-kit-acp/src/client/agent.rs
           fails 'assertion failed: harness' --lib -- a_late_answer_is_not_applied
           sed -i 's/(request_id.to_string(), approval_id.map(str::to_string))/(request_id.to_string(), approval_id.map(|_| String::new()))/' crates/goose/src/agents/tool_confirmation_coordinator.rs
-          fails 'the answer to the first request approved the second' --test acp_server_test -- test_late_permission_answer
+          fails 'the second request took the answer to the first' --test acp_server_test -- test_late_permission_answer
