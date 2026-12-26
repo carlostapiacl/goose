@@ -88,7 +88,7 @@ jobs:
         env:
           GOOSE_DISABLE_KEYRING: "1"
         run: |
-          cargo test -p goose --test developer_sandbox_command --test acp_sandbox_command_test --test schedule_sandbox
+          cargo test -p goose --features scheduler --test developer_sandbox_command --test acp_sandbox_command_test --test schedule_sandbox
       - name: File tool tests as root
         if: runner.os == 'Linux'
         run: |
@@ -115,7 +115,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [paths, recipes]
+        part: [paths, starts]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -151,13 +151,11 @@ jobs:
           else
           sed -i 's/\.to_lowercase()\.to_uppercase()\.to_lowercase()/.to_lowercase()/' crates/goose/src/sandbox/paths.rs
           expect_failure --lib -- other_spellings_of_a_loaded_directory
-          sed -i 's/if !requested() {/if true {/' crates/goose/src/sandbox/recipes.rs
+          sed -i 's/^    requested()\.then(|| {/    false.then(|| {/' crates/goose/src/sandbox/mod.rs
           expect_failure --test developer_sandbox_command
-          sed -i 's/ \&\& crate::sandbox::requested() {/ \&\& false {/' crates/goose/src/agents/schedule_tool.rs
-          expect_failure --test schedule_sandbox
-          sed -i 's/(!own \&\& super::requested())/(false \&\& !own)/' crates/goose/src/sandbox/paths.rs
-          expect_failure --test developer_sandbox_command
-          sed -i 's/entry\.runs_own_tool_loop()\.then(/(false \&\& entry.runs_own_tool_loop()).then(/' crates/goose/src/sandbox/recipes.rs
+          sed -i 's/^    requested()\.then(|| {/    false.then(|| {/' crates/goose/src/sandbox/mod.rs
+          expect_failure --features scheduler --test schedule_sandbox
+          sed -i 's/Ok(if codex || self/Ok(if (codex \&\& false) || self/' crates/goose/src/agents/services.rs
           expect_failure --test developer_sandbox_command
           fi
 

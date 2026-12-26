@@ -85,17 +85,10 @@ impl ScheduleTool {
                 )
             })?;
 
-        // A scheduled recipe runs unattended, with its own extensions and in goose's directory
-        // instead of the session's. With a sandbox set only a person starts one.
-        if matches!(action, "create" | "run_now" | "unpause") && crate::sandbox::requested() {
-            return Err(ErrorData::new(
-                ErrorCode::INVALID_REQUEST,
-                format!(
-                    "'{action}' isn't available while {} is set: ask the user to do it",
-                    crate::sandbox::SANDBOX_COMMAND_KEY
-                ),
-                None,
-            ));
+        if matches!(action, "create" | "run_now" | "unpause") {
+            if let Some(refusal) = crate::sandbox::start_refusal(&format!("'{action}'")) {
+                return Err(ErrorData::new(ErrorCode::INVALID_REQUEST, refusal, None));
+            }
         }
 
         match action {

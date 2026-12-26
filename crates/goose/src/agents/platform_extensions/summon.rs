@@ -816,6 +816,9 @@ impl SummonClient {
         working_dir: &Path,
         arguments: Option<JsonObject>,
     ) -> Result<CallToolResult, String> {
+        if let Some(refusal) = crate::sandbox::start_refusal("delegate") {
+            return Err(refusal);
+        }
         let params: DelegateParams = arguments
             .map(|args| serde_json::from_value(serde_json::Value::Object(args)))
             .transpose()
@@ -841,7 +844,7 @@ impl SummonClient {
 
         if let Some(subagent_id) = &params.resume {
             return self
-                .resume_subagent(subagent_id, params.instructions, &session)
+                .resume_subagent(subagent_id, params.instructions, &session.id)
                 .await;
         }
         self.create_subagent(params, &session).await
@@ -851,7 +854,7 @@ impl SummonClient {
         &self,
         subagent_id: &str,
         instructions: Option<String>,
-        parent: &Session,
+        parent_id: &str,
     ) -> Result<CallToolResult, String> {
         let session_manager = &self.context.session_manager;
         let subagent = session_manager
@@ -859,16 +862,11 @@ impl SummonClient {
             .await
             .map_err(|e| format!("Failed to load subagent {subagent_id}: {e}"))?;
         if subagent.session_type != SessionType::SubAgent
-            || subagent.parent_session_id.as_deref() != Some(parent.id.as_str())
+            || subagent.parent_session_id.as_deref() != Some(parent_id)
         {
             return Err(format!(
                 "Subagent {subagent_id} does not belong to this session"
             ));
-        }
-        if let Some(refusal) =
-            crate::sandbox::delegate_dir_refusal(&subagent.working_dir, &parent.working_dir)
-        {
-            return Err(refusal);
         }
         let completed = subagent
             .conversation
@@ -901,25 +899,9 @@ impl SummonClient {
         let mut recipe = self
             .build_delegate_recipe(&params, &parent.id, &parent.working_dir)
             .await?;
-        crate::sandbox::restrict_recipe(
-            &mut recipe,
-            &EnabledExtensionsState::extensions_or_default(
-                Some(&parent.extension_data),
-                Config::global(),
-            ),
-        )?;
         let subagent_config = self
             .resolve_subagent_config(&params, &recipe, parent)
             .map_err(|e| format!("Failed to resolve subagent config: {e}"))?;
-        let chosen_by_user = [
-            parent.provider_name.clone(),
-            Config::global().get_param("GOOSE_SUBAGENT_PROVIDER").ok(),
-        ];
-        if let Some(refusal) =
-            crate::sandbox::provider_refusal(&subagent_config.provider_name, &chosen_by_user).await
-        {
-            return Err(refusal);
-        }
         crate::providers::get_from_registry(&subagent_config.provider_name)
             .await
             .map_err(|_| {
@@ -1269,15 +1251,7 @@ impl SummonClient {
         }
 
         let effective_working_dir = match &params.working_dir {
-            Some(dir) => {
-                let dir = resolve_working_dir(&session.working_dir, dir)?;
-                if let Some(refusal) =
-                    crate::sandbox::delegate_dir_refusal(&dir, &session.working_dir)
-                {
-                    anyhow::bail!(refusal);
-                }
-                dir
-            }
+            Some(dir) => resolve_working_dir(&session.working_dir, dir)?,
             None => session.working_dir.clone(),
         };
 
@@ -1417,7 +1391,7 @@ impl PlatformExtension for SummonClient {
 
         let mut tools = vec![self.create_load_tool()];
 
-        if !is_subagent {
+        if !is_subagent && !crate::sandbox::requested() {
             tools.push(self.create_delegate_tool());
         }
 
@@ -1465,6 +1439,9 @@ impl PlatformExtension for SummonClient {
     }
 
     async fn get_instructions(&self, session_id: &str, working_dir: &Path) -> Option<String> {
+        if crate::sandbox::requested() {
+            return None;
+        }
         let sources = self.get_sources(session_id, working_dir).await;
         let instructions = build_subagent_instructions(&sources);
         (!instructions.is_empty()).then_some(instructions)

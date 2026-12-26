@@ -152,20 +152,6 @@ pub fn file_write_refusal(path: &Path, cwd: &Path) -> Option<String> {
     hard_link_refusal(&real)
 }
 
-/// A delegate works where its session does: the shell could replace a directory below it with a
-/// link, and the delegate would write wherever that leads.
-pub(crate) fn delegate_dir_refusal(dir: &Path, session_dir: &Path) -> Option<String> {
-    let own = dir == session_dir || session_dir.canonicalize().is_ok_and(|own| own == dir);
-    (!own && super::requested()).then(|| {
-        format!(
-            "a delegate can't work in {} while {SANDBOX_COMMAND_KEY} is set: it works in the \
-             session's directory, {}",
-            dir.display(),
-            session_dir.display()
-        )
-    })
-}
-
 fn loaded_dir(real: &Path, cwd: &Path) -> Option<PathBuf> {
     let cwd = resolved(cwd);
     real.ancestors()

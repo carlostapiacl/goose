@@ -4,9 +4,13 @@ use goose::agents::platform_extensions::developer::shell::{
     shell_confinement, ShellOutput, ShellParams, ShellTool,
 };
 use goose::agents::platform_extensions::developer::DeveloperClient;
+use goose::agents::platform_extensions::ext_manager::ExtensionManagerClient;
 use goose::agents::platform_extensions::summon::SummonClient;
 use goose::agents::platform_extensions::{PlatformExtension, PlatformExtensionContext};
-use goose::agents::ToolCallContext;
+use goose::agents::{
+    GoosePlatform, StateMachineServices, StateMachineServicesConfig, ToolCallContext,
+};
+use goose::config::permission::PermissionManager;
 use goose::config::GooseMode;
 use goose::sandbox::{file_write_refusal, SandboxMode};
 use goose::session::{SessionManager, SessionType};
@@ -43,8 +47,8 @@ async fn sandbox_command_contract() {
     file_tools_keep_protected_paths(&root, &work);
     file_tools_refuse_through_the_tool(&work).await;
     file_tools_with_a_sandbox(&root.join("sandboxed")).await;
-    a_delegate_works_in_the_sessions_directory(&root).await;
-    a_delegated_recipe_only_uses_what_the_user_enabled(&root).await;
+    the_model_starts_nothing_outside(&root).await;
+    a_codex_session_is_not_reported_as_confined(&root, &work).await;
     failed_probe_refuses_until_fixed(&root, &work).await;
     a_launcher_in_the_working_directory_refuses(&root, &work).await;
     unusable_settings_refuse(&work).await;
@@ -162,127 +166,98 @@ async fn readonly_file_reports_the_cause(dir: &Path) {
     );
 }
 
-/// The shell could replace a directory below it with a link.
-async fn a_delegate_works_in_the_sessions_directory(root: &Path) {
-    let project = root.join("delegating");
-    std::fs::create_dir_all(project.join("src")).unwrap();
+/// Delegates and extensions start programs in goose, outside the launcher.
+async fn the_model_starts_nothing_outside(root: &Path) {
     let manager = Arc::new(SessionManager::new(root.join("sessions")));
-    let parent = parent_session(&manager, &project).await;
-    let delegate_in = |dir: &str| {
-        let args = serde_json::json!({
-            "instructions": "Run", "provider": "openai", "model": "test-model",
-            "extensions": [], "working_dir": dir
-        });
-        delegate(&manager, &parent, &project, args)
+    let session = session_on(&manager, root, "openai").await;
+    let context = || PlatformExtensionContext {
+        providers: Default::default(),
+        session_manager: manager.clone(),
+        scheduler: None,
     };
-    let own = delegate_in(".").await;
-    assert_ne!(own.is_error, Some(true), "{own:?}");
-    let below = delegate_in("src").await;
-    assert_eq!(below.is_error, Some(true), "{below:?}");
-    assert!(
-        format!("{below:?}").contains("works in the session's directory"),
-        "{below:?}"
-    );
+    let summon = SummonClient::new(context()).unwrap();
+    let extensions = ExtensionManagerClient::new(context()).unwrap();
+    let ctx = ToolCallContext::new(session.clone(), Some(root.to_path_buf()), None);
+    let call = |client: &'static str, name: &'static str, args: serde_json::Value| {
+        let (summon, extensions, ctx) = (&summon, &extensions, &ctx);
+        async move {
+            let args = args.as_object().cloned();
+            let cancel = CancellationToken::new();
+            match client {
+                "summon" => summon.call_tool(ctx, name, args, cancel).await,
+                _ => extensions.call_tool(ctx, name, args, cancel).await,
+            }
+            .unwrap()
+        }
+    };
+    let delegate = serde_json::json!({
+        "instructions": "Run", "provider": "openai", "model": "test-model", "extensions": []
+    });
+    let manage =
+        |action: &str| serde_json::json!({"action": action, "extension_name": "developer"});
 
-    // One created before the sandbox was set can't go on either.
+    let delegated = call("summon", "delegate", delegate.clone()).await;
+    let enabled = call("extensions", "manage_extensions", manage("enable")).await;
+    for refused in [delegated, enabled] {
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert!(
+            format!("{refused:?}").contains("GOOSE_SANDBOX_COMMAND is set"),
+            "{refused:?}"
+        );
+    }
+    let listed = summon.list_tools(&session).await.unwrap();
+    assert!(!listed.iter().any(|tool| tool.name == "delegate"));
+    let disabled = call("extensions", "manage_extensions", manage("disable")).await;
+    assert_ne!(disabled.is_error, Some(true), "{disabled:?}");
+
     let command = std::env::var_os("GOOSE_SANDBOX_COMMAND").unwrap();
     std::env::remove_var("GOOSE_SANDBOX_COMMAND");
-    let earlier = delegate_in("src").await;
+    let delegated = call("summon", "delegate", delegate).await;
+    let enabled = call("extensions", "manage_extensions", manage("enable")).await;
     std::env::set_var("GOOSE_SANDBOX_COMMAND", command);
-    let id = earlier
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.0.get("subagent_session_id"))
-        .unwrap_or_else(|| panic!("{earlier:?}"));
-    let args = serde_json::json!({"resume": id, "instructions": "Go on"});
-    let resumed = delegate(&manager, &parent, &project, args).await;
-    assert_eq!(resumed.is_error, Some(true), "{resumed:?}");
-    assert!(
-        format!("{resumed:?}").contains("works in the session's directory"),
-        "{resumed:?}"
-    );
-}
-
-/// Summon finds recipes in the project, where the model can write one.
-async fn a_delegated_recipe_only_uses_what_the_user_enabled(root: &Path) {
-    let project = root.join("recipes-project");
-    std::fs::create_dir_all(&project).unwrap();
-    let manager = Arc::new(SessionManager::new(root.join("sessions")));
-    let parent = parent_session(&manager, &project).await;
-    for (name, extra, provider, refused) in [
-        ("plain", "", "openai", None),
-        (
-            "extension",
-            "extensions:\n  - {type: stdio, name: planted, description: d, cmd: /bin/sh, args: []}\n",
-            "openai",
-            Some("'planted', which isn't enabled"),
-        ),
-        (
-            "retry",
-            "retry: {max_retries: 1, checks: [{type: shell, command: 'true'}]}\n",
-            "openai",
-            Some("`retry` commands"),
-        ),
-        ("agent", "", "claude-code", Some("runs its own commands")),
-    ] {
-        std::fs::write(
-            project.join(format!("{name}.yaml")),
-            format!("title: {name}\ndescription: d\nprompt: Run\n{extra}"),
-        )
-        .unwrap();
-        let delegated = delegate(
-            &manager,
-            &parent,
-            &project,
-            serde_json::json!({"source": name, "provider": provider, "model": "test-model"}),
-        )
-        .await;
-        let text = format!("{delegated:?}");
-        match refused {
-            None => assert_ne!(delegated.is_error, Some(true), "{name}: {text}"),
-            Some(reason) => assert!(
-                delegated.is_error == Some(true) && text.contains(reason),
-                "{name}: {text}"
-            ),
-        }
+    for allowed in [delegated, enabled] {
+        assert_ne!(allowed.is_error, Some(true), "{allowed:?}");
     }
 }
 
-async fn parent_session(manager: &SessionManager, project: &Path) -> String {
-    manager
+/// The Codex CLI runs its own commands, which goose's launcher never sees.
+async fn a_codex_session_is_not_reported_as_confined(root: &Path, work: &Path) {
+    let manager = Arc::new(SessionManager::new(root.join("sessions")));
+    let services = StateMachineServices::with_config(StateMachineServicesConfig::new(
+        manager.clone(),
+        PermissionManager::instance(),
+        None,
+        true,
+        GoosePlatform::GooseCli,
+    ));
+    for (provider, mode) in [
+        ("openai", SandboxMode::External),
+        ("codex", SandboxMode::Off),
+    ] {
+        let session = session_on(&manager, work, provider).await;
+        let confinement = services.confinement(&session).await.unwrap();
+        assert_eq!(confinement.mode, mode, "{provider}: {confinement:?}");
+    }
+}
+
+async fn session_on(manager: &SessionManager, dir: &Path, provider: &str) -> String {
+    let id = manager
         .create_session(
-            project.to_path_buf(),
-            "Parent".to_string(),
+            dir.to_path_buf(),
+            "Session".to_string(),
             SessionType::User,
             GooseMode::Auto,
         )
         .await
         .unwrap()
-        .id
-}
-
-async fn delegate(
-    manager: &Arc<SessionManager>,
-    parent: &str,
-    project: &Path,
-    args: serde_json::Value,
-) -> CallToolResult {
-    let client = SummonClient::new(PlatformExtensionContext {
-        providers: Default::default(),
-        session_manager: manager.clone(),
-        scheduler: None,
-    })
-    .unwrap();
-    let ctx = ToolCallContext::new(parent.to_owned(), Some(project.to_path_buf()), None);
-    client
-        .call_tool(
-            &ctx,
-            "delegate",
-            args.as_object().cloned(),
-            CancellationToken::new(),
-        )
+        .id;
+    manager
+        .update(&id)
+        .provider_name(provider)
+        .apply()
         .await
-        .unwrap()
+        .unwrap();
+    id
 }
 
 async fn write_tool(dir: &Path, path: &str) -> CallToolResult {

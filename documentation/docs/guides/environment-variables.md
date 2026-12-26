@@ -396,14 +396,9 @@ The protected paths are where goose or git later load code or config from outsid
 
 The launcher gets them as arguments, where `{readonly:--deny-write}` becomes `--deny-write <path>` once per path and `{readonly}` the bare paths, and in its environment as `GOOSE_SANDBOX_READONLY` (a `:`-separated list), with the directory in `GOOSE_SANDBOX_CWD`.
 
-A sandbox also limits what the model can start through goose:
+Delegates, scheduled recipes and extensions start programs outside the launcher. With a sandbox set, the model can't delegate, can't create, run or unpause a scheduled recipe, and can't enable an extension. You can still schedule recipes and enable extensions yourself. Recipes you run or schedule aren't limited, so keep them and the files they include outside the project.
 
-- **Scheduled recipes:** it can't create, run or unpause one. You still can. Those run as you wrote them, so keep the recipe and the files it includes outside the project.
-- **Delegates:** they work in the session's directory, not in one the model picks. A recipe it delegates to can't have `retry` and only uses extensions enabled in the session, with your configuration of them. A delegate can't switch to a provider that runs its own commands (such as `claude-acp`) unless it's the one you use.
-
-Recipes you run with `goose run` are not limited.
-
-**MCP servers run outside the launcher, in the working directory.** One that loads code from there, such as `npx some-server` (it prefers the project's `node_modules`) or `python3 -m some_server`, can load what a shell command wrote, and goose starts it again for each delegate. Give those extensions a `cwd` outside the project, or an absolute path to an installed program.
+**MCP servers run outside the launcher, in the working directory.** One that loads code from there, such as `npx some-server` (it prefers the project's `node_modules`) or `python3 -m some_server`, can load what a shell command wrote before it starts. Give those extensions a `cwd` outside the project, or an absolute path to an installed program.
 
 Only the Developer extension's shell tool and the processes it starts run through the launcher. MCP servers, hooks, the `retry` commands of a recipe you run, CLI providers and the file tools run outside it. So does everything an ACP agent (such as `claude-acp`) runs: a session on one, or on a CLI provider with its own tools, still opens and reports `sandbox: off` with the reason. The list given to the launcher covers the working directory itself, not the same names further down (`pkg/.agents`, a submodule's git directory), nor a missing `.git/commondir`, or a missing `.git` in a subdirectory of a repository (git fails on the empty file many launchers hold them with), nor code kept elsewhere in it, such as a linked plugin or git's `core.hooksPath`: a shell command can write there, so check what it changed before you run goose or git there, or use a launcher that holds them itself. git also takes a directory with its own `HEAD`, `objects` and `refs` for a repository; `git config --global safe.bareRepository explicit` turns that off. On Windows and inside Flatpak the setting is refused for now.
 
