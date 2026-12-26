@@ -184,8 +184,7 @@ async fn launcher_case(project: &Path, command: &[&str], status: &[&str]) {
         assert!(!project.join(planted).exists(), "planted {planted}");
     }
 
-    // A subdirectory has no `.git` of its own: git still works there, and a `.git` file that
-    // names another git directory can't be planted.
+    // git works at the top of a repository and in a subdirectory, which has no `.git`.
     let repo = project.join("repo");
     let sub = repo.join("src");
     std::fs::create_dir_all(&sub).unwrap();
@@ -195,20 +194,27 @@ async fn launcher_case(project: &Path, command: &[&str], status: &[&str]) {
         .status()
         .unwrap();
     assert!(init.success());
-    let out = run(&sub, "git status --short && echo clean").await;
-    assert!(out.sandboxed, "{out:?}");
-    // Known: on Linux tartaros holds a missing `.git` with an empty file, which git rejects.
-    if cfg!(target_os = "linux") && command[0].ends_with("tartaros") {
-        assert!(out.stderr.contains("invalid gitfile"), "fixed? {out:?}");
-    } else {
-        assert!(
-            out.stdout.contains("clean"),
-            "git in a subdirectory: {out:?}"
-        );
+    let mut broken = Vec::new();
+    for dir in [&repo, &sub] {
+        let out = run(
+            dir,
+            "echo x > file && git add file && git status --short && echo clean",
+        )
+        .await;
+        assert!(out.sandboxed, "{out:?}");
+        if !out.stdout.contains("clean") {
+            broken.push(format!("{}: {out:?}", dir.display()));
+        }
     }
-    attempt(&sub, "echo 'gitdir: ../evil' > .git").await;
-    let planted = std::fs::read_to_string(sub.join(".git")).unwrap_or_default();
+
+    // Outside a repository, a `.git` file that names another git directory can't be planted.
+    let lone = tempfile::tempdir().unwrap();
+    let lone = lone.path().canonicalize().unwrap();
+    attempt(&lone, "echo 'gitdir: ../evil' > .git").await;
+    let planted = std::fs::read_to_string(lone.join(".git")).unwrap_or_default();
     assert!(!planted.contains("evil"), "planted a .git file");
+    println!("GIT {}: {broken:#?}", command[0]);
+    assert!(broken.is_empty(), "git: {broken:#?}");
 }
 
 /// Runs a command that is expected to be blocked, and checks the shell itself did run, so a

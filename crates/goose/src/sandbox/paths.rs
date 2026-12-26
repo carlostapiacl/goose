@@ -9,16 +9,8 @@ use super::SANDBOX_COMMAND_KEY;
 use crate::config::paths::{Paths, SourceDirs};
 use crate::config::Config;
 
-/// Paths relative to the workspace that goose or git load later, outside the sandbox.
-const WORKSPACE_READONLY: [&str; 7] = [
-    ".agents",
-    ".goose",
-    ".config/goose",
-    ".git/hooks",
-    ".git/config",
-    ".git/config.worktree",
-    ".git/commondir",
-];
+/// Paths relative to the workspace that goose loads later, outside the sandbox.
+const WORKSPACE_READONLY: [&str; 3] = [".agents", ".goose", ".config/goose"];
 
 /// What git loads from a git directory: hooks it runs, config that can name programs, and
 /// `commondir`, which moves both somewhere else.
@@ -68,29 +60,40 @@ fn session_paths(cwd: &Path) -> Vec<PathBuf> {
     paths.extend(SourceDirs::for_working_dir(cwd).all().map(absolute));
     paths.extend(Config::global().config_paths().iter().map(absolute));
     paths.extend(WORKSPACE_READONLY.iter().map(|rel| cwd.join(rel)));
-    // A session can run in a subdirectory of a repository, and in a linked worktree or a
-    // checkout with a separate git dir `.git` is a file naming the directories git reads.
-    if let Ok(canonical) = cwd.canonicalize() {
-        let own = canonical.join(".git");
-        // Where there is none, a command could create a file that names its own.
-        if !std::fs::symlink_metadata(&own).is_ok_and(|metadata| metadata.is_dir()) {
-            paths.push(cwd.join(".git"));
+    paths.extend(git_paths(cwd));
+    paths
+}
+
+/// A session can run in a subdirectory of a repository, and in a linked worktree or a checkout
+/// with a separate git dir `.git` is a file naming the directories git reads.
+fn git_paths(cwd: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let own = cwd.join(".git");
+    let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    // The nearest `.git` that names a git directory: one that names none doesn't hide the
+    // repository above it.
+    let repository = canonical.ancestors().find_map(|dir| {
+        let git_dirs = crate::hints::import_files::git_metadata_directories(dir);
+        (!git_dirs.is_empty()).then(|| (dir.join(".git"), git_dirs))
+    });
+    match std::fs::symlink_metadata(&own) {
+        Ok(metadata) if metadata.is_dir() => {
+            paths.extend(GIT_DIR_READONLY.iter().map(|name| own.join(name)));
         }
-        // The nearest `.git` that names a git directory: one that names none doesn't hide the
-        // repository above it.
-        let repository = canonical.ancestors().find_map(|dir| {
-            let git_dirs = crate::hints::import_files::git_metadata_directories(dir);
-            (!git_dirs.is_empty()).then(|| (dir.join(".git"), git_dirs))
-        });
-        if let Some((dot_git, git_dirs)) = repository {
-            // A `.git` file is the pointer to the git directory: rewriting it moves git's hooks
-            // and config to wherever it then names.
-            if std::fs::symlink_metadata(&dot_git).is_ok_and(|metadata| metadata.is_file()) {
-                paths.push(dot_git);
-            }
-            for git_dir in git_dirs.into_iter().filter(|git_dir| *git_dir != own) {
-                paths.extend(GIT_DIR_READONLY.iter().map(|name| git_dir.join(name)));
-            }
+        // A command could create one that names its own git directory. Below a repository it
+        // isn't listed: launchers hold a missing path with a placeholder, and git stops there.
+        Err(_) if repository.is_some() => {}
+        _ => paths.push(own),
+    }
+    let own = canonical.join(".git");
+    if let Some((dot_git, git_dirs)) = repository {
+        // A `.git` file is the pointer to the git directory: rewriting it moves git's hooks
+        // and config to wherever it then names.
+        if std::fs::symlink_metadata(&dot_git).is_ok_and(|metadata| metadata.is_file()) {
+            paths.push(dot_git);
+        }
+        for git_dir in git_dirs.into_iter().filter(|git_dir| *git_dir != own) {
+            paths.extend(GIT_DIR_READONLY.iter().map(|name| git_dir.join(name)));
         }
     }
     paths
@@ -419,14 +422,20 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_without_its_own_repository_protects_the_git_file() {
+    fn a_missing_git_file_is_listed_only_outside_a_repository() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().canonicalize().unwrap();
         assert!(protected_paths(&repo).contains(&repo.join(".git")));
         std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(repo.join("src")).unwrap();
         assert!(!protected_paths(&repo).contains(&repo.join(".git")));
-        assert!(protected_paths(&repo.join("src")).contains(&repo.join("src/.git")));
+        let paths = protected_paths(&repo.join("src"));
+        assert!(
+            !paths
+                .iter()
+                .any(|path| path.starts_with(repo.join("src/.git"))),
+            "{paths:?}"
+        );
     }
 
     #[test]
