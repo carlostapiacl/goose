@@ -12,10 +12,6 @@ use crate::config::Config;
 /// Paths relative to the workspace that goose loads later, outside the sandbox.
 const WORKSPACE_READONLY: [&str; 3] = [".agents", ".goose", ".config/goose"];
 
-/// What git loads from a git directory: hooks it runs, config that can name programs, and
-/// `commondir`, which moves both somewhere else.
-const GIT_DIR_READONLY: [&str; 4] = ["hooks", "config", "config.worktree", "commondir"];
-
 /// Directories the file tools don't write to at any depth: goose or git load code or config from
 /// them when run there, and a `.git` file names another directory to load it from.
 const LOADED_DIRS: [&str; 5] = [
@@ -64,6 +60,20 @@ fn session_paths(cwd: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// What git loads from a git directory: hooks it runs, config that can name programs, and
+/// `commondir`, which moves both somewhere else. Launchers hold a missing path with an empty
+/// placeholder, and git doesn't run with an empty `commondir`, so it's listed only if it exists.
+fn git_dir_paths(git_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = ["hooks", "config", "config.worktree"]
+        .map(|name| git_dir.join(name))
+        .to_vec();
+    let commondir = git_dir.join("commondir");
+    if std::fs::symlink_metadata(&commondir).is_ok() {
+        paths.push(commondir);
+    }
+    paths
+}
+
 /// A session can run in a subdirectory of a repository, and in a linked worktree or a checkout
 /// with a separate git dir `.git` is a file naming the directories git reads.
 fn git_paths(cwd: &Path) -> Vec<PathBuf> {
@@ -78,10 +88,10 @@ fn git_paths(cwd: &Path) -> Vec<PathBuf> {
     });
     match std::fs::symlink_metadata(&own) {
         Ok(metadata) if metadata.is_dir() => {
-            paths.extend(GIT_DIR_READONLY.iter().map(|name| own.join(name)));
+            paths.extend(git_dir_paths(&own));
         }
         // A command could create one that names its own git directory. Below a repository it
-        // isn't listed: launchers hold a missing path with a placeholder, and git stops there.
+        // isn't listed either: git stops at the placeholder.
         Err(_) if repository.is_some() => {}
         _ => paths.push(own),
     }
@@ -93,7 +103,7 @@ fn git_paths(cwd: &Path) -> Vec<PathBuf> {
             paths.push(dot_git);
         }
         for git_dir in git_dirs.into_iter().filter(|git_dir| *git_dir != own) {
-            paths.extend(GIT_DIR_READONLY.iter().map(|name| git_dir.join(name)));
+            paths.extend(git_dir_paths(&git_dir));
         }
     }
     paths
@@ -445,17 +455,20 @@ mod tests {
         std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let paths = protected_paths(&repo.join("src"));
-        for name in ["hooks", "config", "config.worktree", "commondir"] {
+        for name in ["hooks", "config", "config.worktree"] {
             assert!(
                 paths.contains(&repo.join(".git").join(name)),
                 "{name}: {paths:?}"
             );
         }
-        let at_top = protected_paths(&repo);
-        assert!(
-            at_top.contains(&repo.join(".git/commondir")),
-            "in its own directory too: {at_top:?}"
-        );
+        let commondir = repo.join(".git/commondir");
+        for cwd in [repo.clone(), repo.join("src")] {
+            assert!(!protected_paths(&cwd).contains(&commondir));
+        }
+        std::fs::write(&commondir, ".\n").unwrap();
+        for cwd in [repo.clone(), repo.join("src")] {
+            assert!(protected_paths(&cwd).contains(&commondir));
+        }
     }
 
     #[test]
@@ -487,11 +500,7 @@ mod tests {
         std::fs::write(linked.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
         for cwd in [linked.clone(), linked.join("src")] {
             let paths = protected_paths(&cwd);
-            for path in [
-                linked.join(".git"),
-                own.join("commondir"),
-                root.join("main/.git/commondir"),
-            ] {
+            for path in [linked.join(".git"), own.join("commondir")] {
                 assert!(paths.contains(&path), "{}: {paths:?}", path.display());
             }
         }

@@ -195,12 +195,12 @@ async fn launcher_case(project: &Path, command: &[&str], status: &[&str]) {
         .unwrap();
     assert!(init.success());
     let mut broken = Vec::new();
-    for dir in [&repo, &sub] {
-        let out = run(
-            dir,
-            "echo x > file && git add file && git status --short && echo clean",
-        )
-        .await;
+    // The index is outside the working directory of a session in the subdirectory.
+    for (dir, command) in [
+        (&repo, "echo x > file && git add file && git -c user.name=t -c user.email=t@t commit -qm t && echo clean"),
+        (&sub, "echo x > file && git status --short && echo clean"),
+    ] {
+        let out = run(dir, command).await;
         assert!(out.sandboxed, "{out:?}");
         if !out.stdout.contains("clean") {
             broken.push(format!("{}: {out:?}", dir.display()));
