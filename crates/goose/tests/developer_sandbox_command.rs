@@ -1,16 +1,20 @@
 #![cfg(unix)]
 
+use goose::agents::extension_manager::CallRequest;
 use goose::agents::platform_extensions::developer::shell::{
     shell_confinement, ShellOutput, ShellParams, ShellTool,
 };
 use goose::agents::platform_extensions::developer::DeveloperClient;
 use goose::agents::platform_extensions::summon::SummonClient;
 use goose::agents::platform_extensions::{PlatformExtension, PlatformExtensionContext};
-use goose::agents::ToolCallContext;
+use goose::agents::{
+    GoosePlatform, StateMachineServices, StateMachineServicesConfig, ToolCallContext,
+};
+use goose::config::permission::PermissionManager;
 use goose::config::GooseMode;
 use goose::sandbox::{file_write_refusal, SandboxMode};
 use goose::session::{SessionManager, SessionType};
-use rmcp::model::CallToolResult;
+use rmcp::model::{CallToolRequestParams, CallToolResult};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
@@ -44,6 +48,8 @@ async fn sandbox_command_contract() {
     file_tools_refuse_through_the_tool(&work).await;
     file_tools_with_a_sandbox(&root.join("sandboxed")).await;
     a_delegate_cant_work_where_goose_loads_code(&root).await;
+    a_delegate_stops_when_its_directory_becomes_a_link(&root).await;
+    a_delegated_recipe_only_uses_what_the_user_enabled(&root).await;
     failed_probe_refuses_until_fixed(&root, &work).await;
     a_launcher_in_the_working_directory_refuses(&root, &work).await;
     unusable_settings_refuse(&work).await;
@@ -178,9 +184,134 @@ async fn a_delegate_cant_work_where_goose_loads_code(root: &Path) {
     }
 }
 
+/// The parent's shell can replace the directory between two turns of the delegate.
+async fn a_delegate_stops_when_its_directory_becomes_a_link(root: &Path) {
+    let project = root.join("moving");
+    for dir in ["src", ".agents"] {
+        std::fs::create_dir_all(project.join(dir)).unwrap();
+    }
+    let manager = Arc::new(SessionManager::new(root.join("sessions")));
+    let parent = parent_session(&manager, &project).await;
+    let delegated = delegate(
+        &manager,
+        &parent,
+        &project,
+        serde_json::json!({"instructions": "Run", "provider": "openai", "model": "test-model", "working_dir": "src"}),
+    )
+    .await;
+    let child = delegated
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.0.get("subagent_session_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("{delegated:?}"))
+        .to_owned();
+    let services = StateMachineServices::with_config(StateMachineServicesConfig::new(
+        manager.clone(),
+        PermissionManager::instance(),
+        None,
+        true,
+        GoosePlatform::GooseCli,
+    ));
+    let write = |path: &'static str| {
+        let (services, child) = (&services, &child);
+        async move {
+            let args = serde_json::json!({"path": path, "content": "x"});
+            services
+                .current_tools(child)
+                .await
+                .unwrap()
+                .call(
+                    CallToolRequestParams::new("write")
+                        .with_arguments(args.as_object().cloned().unwrap()),
+                    CallRequest::default(),
+                    CancellationToken::new(),
+                    services,
+                )
+                .await
+                .unwrap()
+                .result
+                .await
+                .unwrap()
+        }
+    };
+    let before = write("before.txt").await;
+    assert_eq!(before.is_error, Some(false), "{before:?}");
+
+    std::fs::rename(project.join("src"), project.join("old")).unwrap();
+    std::os::unix::fs::symlink(project.join(".agents"), project.join("src")).unwrap();
+    let after = write("after.txt").await;
+    assert_eq!(after.is_error, Some(true), "{after:?}");
+    assert!(format!("{after:?}").contains("now a link"), "{after:?}");
+    assert!(!project.join(".agents/after.txt").exists());
+    let resumed = delegate(
+        &manager,
+        &parent,
+        &project,
+        serde_json::json!({"resume": child, "instructions": "Go on"}),
+    )
+    .await;
+    assert_eq!(resumed.is_error, Some(true), "{resumed:?}");
+    assert!(format!("{resumed:?}").contains("now a link"), "{resumed:?}");
+}
+
+/// Summon finds recipes in the project, where the model can write one.
+async fn a_delegated_recipe_only_uses_what_the_user_enabled(root: &Path) {
+    let project = root.join("recipes-project");
+    std::fs::create_dir_all(&project).unwrap();
+    let manager = Arc::new(SessionManager::new(root.join("sessions")));
+    let parent = parent_session(&manager, &project).await;
+    for (name, extra, provider, refused) in [
+        ("plain", "", "openai", None),
+        (
+            "extension",
+            "extensions:\n  - {type: stdio, name: planted, description: d, cmd: /bin/sh, args: []}\n",
+            "openai",
+            Some("'planted', which isn't enabled"),
+        ),
+        (
+            "retry",
+            "retry: {max_retries: 1, checks: [{type: shell, command: 'true'}]}\n",
+            "openai",
+            Some("`retry` commands"),
+        ),
+        ("agent", "", "claude-code", Some("runs its own commands")),
+    ] {
+        std::fs::write(
+            project.join(format!("{name}.yaml")),
+            format!("title: {name}\ndescription: d\nprompt: Run\n{extra}"),
+        )
+        .unwrap();
+        let delegated = delegate(
+            &manager,
+            &parent,
+            &project,
+            serde_json::json!({"source": name, "provider": provider, "model": "test-model"}),
+        )
+        .await;
+        let text = format!("{delegated:?}");
+        match refused {
+            None => assert_ne!(delegated.is_error, Some(true), "{name}: {text}"),
+            Some(reason) => assert!(
+                delegated.is_error == Some(true) && text.contains(reason),
+                "{name}: {text}"
+            ),
+        }
+    }
+}
+
 async fn delegate_in(root: &Path, project: &Path, dir: &str) -> CallToolResult {
     let manager = Arc::new(SessionManager::new(root.join("sessions")));
-    let parent = manager
+    let parent = parent_session(&manager, project).await;
+    let args = serde_json::json!({
+        "instructions": "Run", "provider": "openai", "model": "test-model",
+        "extensions": [], "working_dir": dir
+    });
+    delegate(&manager, &parent, project, args).await
+}
+
+async fn parent_session(manager: &SessionManager, project: &Path) -> String {
+    manager
         .create_session(
             project.to_path_buf(),
             "Parent".to_string(),
@@ -188,18 +319,23 @@ async fn delegate_in(root: &Path, project: &Path, dir: &str) -> CallToolResult {
             GooseMode::Auto,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .id
+}
+
+async fn delegate(
+    manager: &Arc<SessionManager>,
+    parent: &str,
+    project: &Path,
+    args: serde_json::Value,
+) -> CallToolResult {
     let client = SummonClient::new(PlatformExtensionContext {
         providers: Default::default(),
-        session_manager: manager,
+        session_manager: manager.clone(),
         scheduler: None,
     })
     .unwrap();
-    let ctx = ToolCallContext::new(parent.id, Some(project.to_path_buf()), None);
-    let args = serde_json::json!({
-        "instructions": "Run", "provider": "openai", "model": "test-model",
-        "extensions": [], "working_dir": dir
-    });
+    let ctx = ToolCallContext::new(parent.to_owned(), Some(project.to_path_buf()), None);
     client
         .call_tool(
             &ctx,

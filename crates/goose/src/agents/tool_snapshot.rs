@@ -58,6 +58,7 @@ pub struct ToolSnapshot {
     pub mcp: crate::agents::extension_manager::McpLease,
     pub(crate) platform: Arc<PlatformTools>,
     write_approvals: Arc<Mutex<HashMap<String, WriteApproval>>>,
+    delegate: bool,
 }
 
 impl ToolSnapshot {
@@ -83,7 +84,19 @@ impl ToolSnapshot {
             mcp,
             platform,
             write_approvals: Arc::default(),
+            delegate: false,
         }
+    }
+
+    pub(crate) fn for_delegate(mut self, delegate: bool) -> Self {
+        self.delegate = delegate;
+        self
+    }
+
+    fn delegate_dir_moved(&self) -> Option<ToolCallResult> {
+        let dir = self.working_dir().filter(|_| self.delegate)?;
+        let refusal = crate::sandbox::delegate_dir_moved(dir)?;
+        Some(Ok(CallToolResult::error(vec![ContentBlock::text(refusal)])).into())
     }
 
     pub fn scope_id(&self) -> &str {
@@ -252,6 +265,9 @@ impl ToolSnapshot {
             )]))
             .into();
         };
+        if let Some(refused) = self.delegate_dir_moved() {
+            return refused;
+        }
         let arguments = call.arguments.clone();
         let directory = self.platform.working_dir.clone();
         let services = Arc::clone(services);
@@ -373,6 +389,9 @@ impl ToolSnapshot {
         cancellation_token: CancellationToken,
         services: &Arc<StateMachineServices>,
     ) -> Result<ToolCallResult, ErrorData> {
+        if let Some(refused) = self.delegate_dir_moved() {
+            return Ok(refused);
+        }
         let catalog = self.platform_catalog().await;
         let item = catalog
             .iter()

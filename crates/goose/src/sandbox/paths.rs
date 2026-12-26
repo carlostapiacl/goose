@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use unicode_normalization::UnicodeNormalization;
+
 use super::settings::configured;
 use super::SANDBOX_COMMAND_KEY;
 use crate::config::paths::{Paths, SourceDirs};
@@ -125,7 +127,8 @@ pub fn file_write_refusal(path: &Path, cwd: &Path) -> Option<String> {
         ));
     }
     let real = resolved(path);
-    if !is_inside(&real, cwd) {
+    // Exact: both are spelled as on disk, and `Work` can be another directory than `work`.
+    if !is_below(&real, &resolved(cwd)) {
         return Some(format!(
             "{} was not written: while {SANDBOX_COMMAND_KEY} is set, files are only written \
              inside the working directory {}",
@@ -164,6 +167,19 @@ pub(crate) fn delegate_dir_refusal(dir: &Path, parent: &Path) -> Option<String> 
     ))
 }
 
+/// goose resolves a delegate's directory when it creates it. The parent's shell can put a link
+/// there afterwards, which would let the delegate write wherever it leads.
+pub(crate) fn delegate_dir_moved(dir: &Path) -> Option<String> {
+    if !super::requested() || dir.canonicalize().is_ok_and(|real| real == dir) {
+        return None;
+    }
+    Some(format!(
+        "the delegate's directory {} is gone or is now a link, so it can't work there while \
+         {SANDBOX_COMMAND_KEY} is set; start a new delegate",
+        dir.display()
+    ))
+}
+
 fn loaded_dir(real: &Path, cwd: &Path) -> Option<PathBuf> {
     let cwd = resolved(cwd);
     real.ancestors()
@@ -176,16 +192,15 @@ fn loaded_dir(real: &Path, cwd: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Whether `real`, already resolved, is somewhere below `cwd`.
-fn is_inside(real: &Path, cwd: &Path) -> bool {
-    let (real, cwd) = (comparable(real), comparable(&resolved(cwd)));
-    real != cwd && real.starts_with(cwd)
+/// Whether `path` is somewhere below `cwd`.
+fn is_below(path: &Path, cwd: &Path) -> bool {
+    path != cwd && path.starts_with(cwd)
 }
 
 /// Whether following `path` goes through something below `cwd`, also when a link there leads out
 /// again: replacing that link changes what `path` names.
 pub(super) fn passes_through(path: &Path, cwd: &Path) -> bool {
-    passes_through_within(path, cwd, 0)
+    passes_through_within(path, &comparable(&resolved(cwd)), 0)
 }
 
 fn passes_through_within(path: &Path, cwd: &Path, depth: usize) -> bool {
@@ -201,7 +216,7 @@ fn passes_through_within(path: &Path, cwd: &Path, depth: usize) -> bool {
             }
             part => {
                 out.push(part);
-                if is_inside(&out, cwd) {
+                if is_below(&comparable(&out), cwd) {
                     return true;
                 }
                 if let Ok(target) = std::fs::read_link(&out) {
@@ -274,13 +289,12 @@ fn resolved_within(path: &Path, depth: usize) -> PathBuf {
     out
 }
 
-/// macOS and Windows file systems ignore case by default, so `.GIT/HOOKS` is `.git/hooks`.
+/// One spelling for every name a file system may take for the same one, to refuse by. Many
+/// ignore case, also on Linux, and by Unicode's rules: on macOS `.agent\u{17f}` is `.agents` and
+/// `.con\u{fb01}g` is `.config`. The round trip through upper case folds those.
 fn comparable(path: &Path) -> PathBuf {
-    if cfg!(any(target_os = "macos", windows)) {
-        PathBuf::from(path.to_string_lossy().to_lowercase())
-    } else {
-        path.to_path_buf()
-    }
+    let name: String = path.to_string_lossy().nfd().collect();
+    PathBuf::from(name.to_lowercase().to_uppercase().to_lowercase())
 }
 
 #[cfg(test)]
@@ -428,6 +442,19 @@ mod tests {
             "agents/x.md",
         ] {
             assert_eq!(loaded_dir(&cwd.join(file), &cwd), None, "{file}");
+        }
+    }
+
+    #[test]
+    fn other_spellings_of_a_loaded_directory_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        for file in [
+            ".GIT/hooks/pre-commit",
+            "pkg/.agent\u{17f}/plugins/x/.mcp.json",
+            "pkg/.con\u{fb01}g/goose/config.yaml",
+        ] {
+            assert!(loaded_dir(&cwd.join(file), &cwd).is_some(), "{file}");
         }
     }
 

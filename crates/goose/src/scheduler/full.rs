@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 use tokio_cron_scheduler::{job::JobId, Job, JobScheduler as TokioJobScheduler};
 use tokio_util::sync::CancellationToken;
 
+use crate::agents::extension::ExtensionConfig;
 use crate::agents::{AgentEvent, SessionConfig, StateMachineServices};
 use crate::config::{resolve_extensions_for_new_session, Config, GooseMode};
 use crate::conversation::message::Message;
@@ -70,6 +71,32 @@ fn read_validated_schedule_recipe(source_path: &Path) -> Result<Vec<u8>, Schedul
         .map_err(|error| SchedulerError::RecipeLoadError(error.to_string()))?;
 
     Ok(bytes)
+}
+
+/// The extensions a scheduled run gets when its recipe names none.
+fn default_extensions() -> Vec<ExtensionConfig> {
+    let mut extensions = resolve_extensions_for_new_session(None, None);
+    extensions.extend(crate::plugins::mcp_servers::enabled_plugin_mcp_servers(
+        std::env::current_dir().ok().as_deref(),
+    ));
+    extensions
+}
+
+/// With a sandbox configured, a scheduled recipe only uses what the user set up.
+async fn restrict_to_user_setup(recipe: &mut Recipe) -> Result<(), String> {
+    crate::sandbox::restrict_recipe(recipe, &default_extensions())?;
+    let Some(provider) = recipe
+        .settings
+        .as_ref()
+        .and_then(|s| s.goose_provider.as_ref())
+    else {
+        return Ok(());
+    };
+    let chosen_by_user = [Config::global().get_goose_provider().ok()];
+    match crate::sandbox::provider_refusal(provider, &chosen_by_user).await {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
 }
 
 async fn persist_jobs(
@@ -307,6 +334,20 @@ impl Scheduler {
                     let recipe_bytes = read_validated_schedule_recipe(&original_recipe_path)?;
                     (original_recipe_path, recipe_bytes)
                 };
+
+            if crate::sandbox::requested() {
+                let mut recipe = validate_recipe_for_scheduling(
+                    &String::from_utf8_lossy(&recipe_bytes),
+                    original_recipe_path
+                        .parent()
+                        .map(|path| path.to_string_lossy().into_owned()),
+                    recipe_file_format(&original_recipe_path),
+                )
+                .map_err(|error| SchedulerError::RecipeLoadError(error.to_string()))?;
+                restrict_to_user_setup(&mut recipe)
+                    .await
+                    .map_err(SchedulerError::RecipeLoadError)?;
+            }
 
             let scheduled_recipes_dir = self
                 .storage_path
@@ -865,13 +906,17 @@ async fn execute_job(
         recipe_path.parent().unwrap_or(Path::new("."))
     };
 
-    let recipe: Recipe = build_recipe_from_template(
+    let mut recipe: Recipe = build_recipe_from_template(
         recipe_content,
         recipe_dir,
         job.parameters.clone(),
         None::<fn(&str, &str) -> anyhow::Result<String>>,
     )
     .map_err(|e| anyhow!(e.to_string()))?;
+    // Checked again: a file the recipe includes can have changed since it was scheduled.
+    restrict_to_user_setup(&mut recipe)
+        .await
+        .map_err(|e| anyhow!(e))?;
 
     let (provider_name, model_config) =
         resolve_provider_and_model_config(Config::global(), None, None, recipe.settings.as_ref())
@@ -889,12 +934,10 @@ async fn execute_job(
         .await?;
     services.touch_session(&session.id).await;
     let result: Result<String> = async {
-        let mut extensions = resolve_extensions_for_new_session(recipe.extensions.as_deref(), None);
-        if recipe.extensions.is_none() {
-            extensions.extend(crate::plugins::mcp_servers::enabled_plugin_mcp_servers(
-                std::env::current_dir().ok().as_deref(),
-            ));
-        }
+        let extensions = match recipe.extensions.as_deref() {
+            Some(own) => resolve_extensions_for_new_session(Some(own), None),
+            None => default_extensions(),
+        };
         for ext in &extensions {
             services.enable_extension(&session.id, ext.clone()).await?;
         }

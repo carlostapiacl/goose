@@ -7,6 +7,7 @@ mod confinement;
 mod launcher;
 mod paths;
 mod probe;
+mod recipes;
 mod settings;
 
 use std::future::Future;
@@ -14,8 +15,9 @@ use std::path::Path;
 
 pub use confinement::{Confinement, SandboxMode};
 pub(crate) use launcher::Launcher;
-pub(crate) use paths::delegate_dir_refusal;
 pub use paths::file_write_refusal;
+pub(crate) use paths::{delegate_dir_moved, delegate_dir_refusal};
+pub(crate) use recipes::{provider_refusal, restrict_recipe};
 pub(crate) use settings::requested;
 
 use launcher::{expand, launcher_env};

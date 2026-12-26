@@ -865,6 +865,9 @@ impl SummonClient {
                 "Subagent {subagent_id} does not belong to this session"
             ));
         }
+        if let Some(refusal) = crate::sandbox::delegate_dir_moved(&subagent.working_dir) {
+            return Err(refusal);
+        }
         let completed = subagent
             .conversation
             .as_ref()
@@ -896,9 +899,25 @@ impl SummonClient {
         let mut recipe = self
             .build_delegate_recipe(&params, &parent.id, &parent.working_dir)
             .await?;
+        crate::sandbox::restrict_recipe(
+            &mut recipe,
+            &EnabledExtensionsState::extensions_or_default(
+                Some(&parent.extension_data),
+                Config::global(),
+            ),
+        )?;
         let subagent_config = self
             .resolve_subagent_config(&params, &recipe, parent)
             .map_err(|e| format!("Failed to resolve subagent config: {e}"))?;
+        let chosen_by_user = [
+            parent.provider_name.clone(),
+            Config::global().get_param("GOOSE_SUBAGENT_PROVIDER").ok(),
+        ];
+        if let Some(refusal) =
+            crate::sandbox::provider_refusal(&subagent_config.provider_name, &chosen_by_user).await
+        {
+            return Err(refusal);
+        }
         crate::providers::get_from_registry(&subagent_config.provider_name)
             .await
             .map_err(|_| {
@@ -1257,6 +1276,8 @@ impl SummonClient {
                 }
                 dir
             }
+            // Resolved like a requested one: a delegate whose directory is a link is refused.
+            None if crate::sandbox::requested() => session.working_dir.canonicalize()?,
             None => session.working_dir.clone(),
         };
 
