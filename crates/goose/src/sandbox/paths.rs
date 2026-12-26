@@ -136,6 +136,21 @@ pub fn file_write_refusal(path: &Path, cwd: &Path) -> Option<String> {
     hard_link_refusal(&real)
 }
 
+/// The model picks where a delegate works. In one of the directories goose or git load from, the
+/// delegate could write there as in any working directory.
+pub(crate) fn delegate_dir_refusal(dir: &Path, parent: &Path) -> Option<String> {
+    if !super::requested() {
+        return None;
+    }
+    let loaded = loaded_dir(&resolved(dir), parent)?;
+    Some(format!(
+        "a delegate can't work in {} while {SANDBOX_COMMAND_KEY} is set: goose or git load {} \
+         outside the sandbox",
+        dir.display(),
+        loaded.display()
+    ))
+}
+
 fn loaded_dir(real: &Path, cwd: &Path) -> Option<PathBuf> {
     let cwd = resolved(cwd);
     real.ancestors()
@@ -217,7 +232,7 @@ pub(super) fn resolved(path: &Path) -> PathBuf {
     resolved_within(path, 0)
 }
 
-/// Linux gives up after 40 links in one lookup; so does this.
+/// Ends a loop of links; Linux gives up on a lookup after as many.
 const MAX_LINKS: usize = 40;
 
 fn resolved_within(path: &Path, depth: usize) -> PathBuf {

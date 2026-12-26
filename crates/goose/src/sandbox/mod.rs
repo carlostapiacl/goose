@@ -14,6 +14,7 @@ use std::path::Path;
 
 pub use confinement::{Confinement, SandboxMode};
 pub(crate) use launcher::Launcher;
+pub(crate) use paths::delegate_dir_refusal;
 pub use paths::file_write_refusal;
 pub(crate) use settings::requested;
 

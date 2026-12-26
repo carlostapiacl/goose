@@ -4,14 +4,18 @@ use goose::agents::platform_extensions::developer::shell::{
     shell_confinement, ShellOutput, ShellParams, ShellTool,
 };
 use goose::agents::platform_extensions::developer::DeveloperClient;
-use goose::agents::platform_extensions::PlatformExtension;
+use goose::agents::platform_extensions::summon::SummonClient;
+use goose::agents::platform_extensions::{PlatformExtension, PlatformExtensionContext};
 use goose::agents::ToolCallContext;
+use goose::config::GooseMode;
 use goose::sandbox::{file_write_refusal, SandboxMode};
+use goose::session::{SessionManager, SessionType};
 use rmcp::model::CallToolResult;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -39,6 +43,7 @@ async fn sandbox_command_contract() {
     file_tools_keep_protected_paths(&root, &work);
     file_tools_refuse_through_the_tool(&work).await;
     file_tools_with_a_sandbox(&root.join("sandboxed")).await;
+    a_delegate_cant_work_where_goose_loads_code(&root).await;
     failed_probe_refuses_until_fixed(&root, &work).await;
     a_launcher_in_the_working_directory_refuses(&root, &work).await;
     unusable_settings_refuse(&work).await;
@@ -154,6 +159,56 @@ async fn readonly_file_reports_the_cause(dir: &Path) {
         format!("{readonly:?}").contains("Permission denied"),
         "{readonly:?}"
     );
+}
+
+async fn a_delegate_cant_work_where_goose_loads_code(root: &Path) {
+    let project = root.join("delegating");
+    for dir in ["src", ".agents/plugins", ".git/modules/lib"] {
+        std::fs::create_dir_all(project.join(dir)).unwrap();
+    }
+    let delegated = delegate_in(root, &project, "src").await;
+    assert_ne!(delegated.is_error, Some(true), "{delegated:?}");
+    for dir in [".agents", ".agents/plugins", ".git/modules/lib"] {
+        let delegated = delegate_in(root, &project, dir).await;
+        assert_eq!(delegated.is_error, Some(true), "{dir}: {delegated:?}");
+        assert!(
+            format!("{delegated:?}").contains("a delegate can't work in"),
+            "{dir}: {delegated:?}"
+        );
+    }
+}
+
+async fn delegate_in(root: &Path, project: &Path, dir: &str) -> CallToolResult {
+    let manager = Arc::new(SessionManager::new(root.join("sessions")));
+    let parent = manager
+        .create_session(
+            project.to_path_buf(),
+            "Parent".to_string(),
+            SessionType::User,
+            GooseMode::Auto,
+        )
+        .await
+        .unwrap();
+    let client = SummonClient::new(PlatformExtensionContext {
+        providers: Default::default(),
+        session_manager: manager,
+        scheduler: None,
+    })
+    .unwrap();
+    let ctx = ToolCallContext::new(parent.id, Some(project.to_path_buf()), None);
+    let args = serde_json::json!({
+        "instructions": "Run", "provider": "openai", "model": "test-model",
+        "extensions": [], "working_dir": dir
+    });
+    client
+        .call_tool(
+            &ctx,
+            "delegate",
+            args.as_object().cloned(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
 }
 
 async fn write_tool(dir: &Path, path: &str) -> CallToolResult {
