@@ -124,7 +124,7 @@ jobs:
           expect_failure() {
             git diff --quiet && exit 1
             if cargo test --locked -p goose "$@" > r.log 2>&1; then cat r.log; exit 1; fi
-            grep -E 'panicked|left:|right:|test result|^error' r.log
+            grep -A2 -E 'panicked|test result|^error' r.log
             grep -q 'test result: FAILED' r.log
             git checkout -- crates
           }
@@ -134,7 +134,7 @@ jobs:
           expect_failure --test acp_sandbox_command_test -- a_session_on_an_acp_agent
           sed -i 's/if entry.0 != entry.1 \&\& /if false \&\& /' crates/goose/src/sandbox/paths.rs
           expect_failure --test developer_sandbox_command
-          sed -i 's/index == 1 \&\& is_path/index == 1 || is_path/' crates/goose/src/sandbox/paths.rs
+          sed -i 's/index == 1 \&\& is_path/index == 1 \&\& (is_path || true)/' crates/goose/src/sandbox/paths.rs
           expect_failure --lib -- a_directory_the_launcher_runs
           sed -i 's/^pub fn discover_filesystem_sources.*/&\n    crate::sandbox::note_loader_root(working_dir);/' crates/goose/src/agents/platform_extensions/summon.rs
           expect_failure --lib -- a_session_does_not_depend_on_anothers_workspace
