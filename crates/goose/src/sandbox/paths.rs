@@ -35,10 +35,7 @@ fn readonly_paths(cwd: &Path) -> Vec<PathBuf> {
 fn base_paths(cwd: &Path) -> Vec<PathBuf> {
     let mut paths = session_paths(cwd);
     let loaded = loaded();
-    // Another session's workspace, such as a delegate's parent, or the directory goose started
-    // in, which a resumed session can leave different from its own (the CLI changes into the
-    // session's directory later). A deleted one has nothing left to load.
-    for root in loaded.roots.iter().filter(|root| root.is_dir()) {
+    for root in &loaded.also_used_by(cwd) {
         paths.extend(WORKSPACE_READONLY.iter().map(|rel| root.join(rel)));
         let SourceDirs {
             local_recipes,
@@ -104,7 +101,29 @@ struct Loaded {
     roots: Vec<PathBuf>,
     dirs: Vec<PathBuf>,
     linked: Vec<PathBuf>,
-    launcher_cwds: Vec<PathBuf>,
+    /// A delegate's directory and that of the session it works for.
+    delegates: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Loaded {
+    /// Directories a session in `cwd` depends on besides its own: where goose started, which a
+    /// resumed session can leave different (the CLI changes into the session's directory
+    /// later), and those of the sessions it was delegated from. A deleted one has nothing left
+    /// to load.
+    fn also_used_by(&self, cwd: &Path) -> Vec<PathBuf> {
+        let mut parents = vec![resolved(cwd)];
+        let mut next = 0;
+        while let Some(dir) = parents.get(next).cloned() {
+            for (_, parent) in self.delegates.iter().filter(|(child, _)| *child == dir) {
+                if !parents.contains(parent) {
+                    parents.push(parent.clone());
+                }
+            }
+            next += 1;
+        }
+        let used = self.roots.iter().cloned().chain(parents.drain(1..));
+        used.filter(|dir| dir.is_dir()).collect()
+    }
 }
 
 fn loaded() -> std::sync::MutexGuard<'static, Loaded> {
@@ -122,11 +141,20 @@ fn note(list: &mut Vec<PathBuf>, path: &Path) {
     }
 }
 
-/// Records a workspace goose loaded code from (plugin hooks at startup, recipes and agents in a
-/// session), so its loaders stay protected for the rest of the process whatever directory a
-/// session runs in.
+/// Records the directory goose started in, which it loaded plugin hooks from, so its loaders
+/// stay protected whatever directory a session runs in.
 pub(crate) fn note_loader_root(root: &Path) {
     note(&mut loaded().roots, root);
+}
+
+/// Records that a delegate works in `dir` for a session in `parent`, which loads its recipes and
+/// launcher files again afterwards: the delegate must not change them.
+pub(crate) fn note_delegate(dir: &Path, parent: &Path) {
+    let entry = (resolved(dir), resolved(parent));
+    let delegates = &mut loaded().delegates;
+    if entry.0 != entry.1 && !delegates.contains(&entry) {
+        delegates.push(entry);
+    }
 }
 
 /// Records a directory goose loaded code from (a plugin), wherever it is, and what the links in
@@ -196,20 +224,15 @@ fn protected_entries(config: &SandboxConfig, cwd: &Path) -> Vec<(PathBuf, PathBu
     if let Some(status_command) = &config.status_command {
         paths.push(PathBuf::from(&status_command[0]));
     }
-    // An argument can name a different file in each working directory (`{cwd}/adapter.mjs`), and
-    // a delegate's isn't its parent's: those of every directory so far stay protected.
-    let mut loaded = loaded();
-    note(&mut loaded.launcher_cwds, cwd);
     let workspace = resolved(cwd);
     paths.extend(launcher_files(config, cwd));
-    for dir in loaded.launcher_cwds.iter().chain(&loaded.roots) {
-        if dir.is_dir() {
-            // Not a directory this session works in: its workspace stays writable.
-            let files = launcher_files(config, dir).into_iter();
-            paths.extend(files.filter(|path| !workspace.starts_with(resolved(path))));
-        }
+    // An argument can name a different file in each working directory (`{cwd}/adapter.mjs`), and
+    // a delegate's isn't its parent's.
+    for dir in loaded().also_used_by(cwd) {
+        // Not a directory this session works in: its workspace stays writable.
+        let files = launcher_files(config, &dir).into_iter();
+        paths.extend(files.filter(|path| !workspace.starts_with(resolved(path))));
     }
-    drop(loaded);
     unique_resolved(paths)
 }
 
@@ -229,7 +252,9 @@ fn launcher_files(config: &SandboxConfig, cwd: &Path) -> Vec<PathBuf> {
             };
             let path = cwd.join(with_cwd(arg, cwd));
             let named = if path.is_dir() {
-                script == Some(index) && is_program_dir(&path, index == 1, cwd)
+                // A bare word right after the program is more often a subcommand (`my-box run`).
+                let is_path = arg.contains(std::path::is_separator);
+                script == Some(index) && is_program_dir(&path, index == 1 && is_path, cwd)
             } else {
                 path.is_file()
                     || (!path.exists() && !cwd.starts_with(&path) && looks_like_a_file(arg))
@@ -628,10 +653,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let [work, app, data] = ["work", "app", "data"].map(|name| root.join(name));
-        for dir in [&work, &app, &data] {
+        // The workspace has a directory with the name of a subcommand, and one that is a program.
+        let [run, program] = ["run", "program"].map(|name| work.join(name));
+        for dir in [&work, &app, &data, &run, &program] {
             std::fs::create_dir(dir).unwrap();
         }
         std::fs::write(app.join("__main__.py"), "").unwrap();
+        std::fs::write(program.join("__main__.py"), "").unwrap();
         std::fs::write(work.join("package.json"), "").unwrap();
         let [app_arg, data_arg] = [&app, &data].map(|path| path.to_str().unwrap());
         for (args, protected) in [
@@ -641,6 +669,9 @@ mod tests {
             (vec!["--rw", data_arg], None),
             (vec!["{cwd}"], None),
             (vec!["{cwd}/.."], None),
+            (vec!["run", "--"], None),
+            (vec!["./run"], Some(&work.join("./run"))),
+            (vec!["program"], Some(&program)),
         ] {
             let config = SandboxConfig {
                 command: std::iter::once("/opt/box/run")
@@ -699,8 +730,40 @@ mod tests {
             status_command: None,
         };
         assert!(protected_paths(&config, &parent).contains(&adapter));
-        let paths = protected_paths(&config, &parent.join("src"));
-        assert!(paths.contains(&adapter), "{paths:?}");
+        let [src, nested] = ["src", "src/nested"].map(|name| parent.join(name));
+        std::fs::create_dir_all(&nested).unwrap();
+        note_delegate(&src, &parent);
+        note_delegate(&nested, &src);
+        for delegate in [&src, &nested] {
+            let paths = protected_paths(&config, delegate);
+            assert!(paths.contains(&adapter), "{paths:?}");
+            assert!(paths.contains(&parent.join(".goose")), "{paths:?}");
+        }
+    }
+
+    /// A workspace whose paths can't be listed for the launcher has no shell of its own; the
+    /// other sessions in the process keep theirs.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_does_not_depend_on_anothers_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [work, other] = ["work", "with:colon"].map(|name| root.join(name));
+        for dir in [&work, &other] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let config = SandboxConfig {
+            command: vec!["/usr/bin/node".into(), "{cwd}/adapter.mjs".into()],
+            status_command: None,
+        };
+        crate::agents::platform_extensions::summon::discover_filesystem_sources(&other);
+        let unlisted = super::super::launcher_env(&other, &protected_paths(&config, &other));
+        assert!(unlisted.is_err());
+        let paths = protected_paths(&config, &work);
+        assert!(
+            !paths.iter().any(|path| path.starts_with(&other)),
+            "{paths:?}"
+        );
     }
 
     #[cfg(unix)]

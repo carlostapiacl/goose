@@ -177,18 +177,8 @@ async fn a_delegate_keeps_its_parents_recipes(root: &Path) {
     std::fs::create_dir_all(recipe.parent().unwrap()).unwrap();
     std::fs::create_dir_all(project.join("src")).unwrap();
     std::fs::write(&recipe, "title: Task\ndescription: d\nprompt: Run\n").unwrap();
-    let client = SummonClient::new(PlatformExtensionContext {
-        providers: Default::default(),
-        session_manager: Arc::new(SessionManager::new(root.join("sessions"))),
-        scheduler: None,
-    })
-    .unwrap();
-    let ctx = ToolCallContext::new("parent".to_owned(), Some(project.clone()), None);
-    let listed = client
-        .call_tool(&ctx, "load", None, CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(format!("{listed:?}").contains("task"), "{listed:?}");
+    let delegated = delegate_in(root, &project, "src").await;
+    assert_ne!(delegated.is_error, Some(true), "{delegated:?}");
 
     for path in [&recipe, &project.join(".claude/agents/reviewer.md")] {
         let write = write_tool(&project.join("src"), path.to_str().unwrap()).await;
