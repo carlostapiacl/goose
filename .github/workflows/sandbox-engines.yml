@@ -137,6 +137,10 @@ jobs:
           expect_failure --lib -- arguments_never_depend_on_the_working_directory
           sed -i 's/if passes_through_within(&parent.join(target)/if false \&\& passes_through_within(\&parent.join(target)/' crates/goose/src/sandbox/paths.rs
           expect_failure --lib -- a_link_in_the_workspace_is_noticed_on_the_way
+          sed -i 's/\.or_else(|| loaded_dir(&real, cwd))/.or(None::<PathBuf>)/' crates/goose/src/sandbox/paths.rs
+          expect_failure --test developer_sandbox_command
+          sed -i 's/if below_cwd(cwd) || below_cwd(&resolved(cwd)) {/if false \&\& below_cwd(cwd) {/' crates/goose/src/sandbox/settings.rs
+          expect_failure --lib -- a_launcher_in_the_working_directory_is_unusable
           sed -i 's/if self.mode == SandboxMode::Off {/if true {/' crates/goose/src/sandbox/confinement.rs
           expect_failure --test acp_sandbox_command_test -- a_session_on_an_acp_agent
 

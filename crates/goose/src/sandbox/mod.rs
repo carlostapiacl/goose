@@ -15,7 +15,6 @@ use std::path::Path;
 pub use confinement::{Confinement, SandboxMode};
 pub(crate) use launcher::Launcher;
 pub use paths::file_write_refusal;
-pub(crate) use paths::note_start_dir;
 pub(crate) use settings::requested;
 
 use launcher::{expand, launcher_env};

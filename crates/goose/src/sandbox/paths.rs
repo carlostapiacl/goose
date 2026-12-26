@@ -3,7 +3,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use super::settings::configured;
 use super::SANDBOX_COMMAND_KEY;
@@ -25,13 +24,15 @@ const WORKSPACE_READONLY: [&str; 7] = [
 /// `commondir`, which moves both somewhere else.
 const GIT_DIR_READONLY: [&str; 4] = ["hooks", "config", "config.worktree", "commondir"];
 
-static STARTED_IN: OnceLock<PathBuf> = OnceLock::new();
-
-/// Records the directory goose loaded its plugin hooks from. The CLI changes into a resumed
-/// session's directory later, which can be one that contains it.
-pub(crate) fn note_start_dir(dir: &Path) {
-    STARTED_IN.get_or_init(|| dir.to_path_buf());
-}
+/// Directories the file tools don't write to at any depth: goose or git load code or config from
+/// them when run there, and a `.git` file names another directory to load it from.
+const LOADED_DIRS: [&str; 5] = [
+    ".git",
+    ".goose",
+    ".agents",
+    ".config/goose",
+    ".claude/agents",
+];
 
 /// The paths a launcher has to keep read-only for a session in `cwd`.
 pub(super) fn protected_paths(cwd: &Path) -> Vec<PathBuf> {
@@ -43,23 +44,7 @@ pub(super) fn protected_paths(cwd: &Path) -> Vec<PathBuf> {
 
 /// Each protected path with the comparable form it resolves to.
 fn protected_entries(cwd: &Path) -> Vec<(PathBuf, PathBuf)> {
-    let mut paths = session_paths(cwd);
-    if let Some(started) = STARTED_IN.get() {
-        paths.extend(start_dir_paths(started, cwd));
-    }
-    unique_resolved(paths)
-}
-
-/// Outside the working directory nothing can write to them.
-fn start_dir_paths(started: &Path, cwd: &Path) -> Vec<PathBuf> {
-    let started = resolved(started);
-    if !is_inside(&started, cwd) {
-        return Vec::new();
-    }
-    WORKSPACE_READONLY
-        .iter()
-        .map(|rel| started.join(rel))
-        .collect()
+    unique_resolved(session_paths(cwd))
 }
 
 /// Every place goose or git later read code or config from. A new loader adds its path here.
@@ -87,6 +72,10 @@ fn session_paths(cwd: &Path) -> Vec<PathBuf> {
     // checkout with a separate git dir `.git` is a file naming the directories git reads.
     if let Ok(canonical) = cwd.canonicalize() {
         let own = canonical.join(".git");
+        // Where there is none, a command could create a file that names its own.
+        if !std::fs::symlink_metadata(&own).is_ok_and(|metadata| metadata.is_dir()) {
+            paths.push(cwd.join(".git"));
+        }
         // The nearest `.git` that names a git directory: one that names none doesn't hide the
         // repository above it.
         let repository = canonical.ancestors().find_map(|dir| {
@@ -122,39 +111,41 @@ pub fn file_write_refusal(path: &Path, cwd: &Path) -> Option<String> {
             path.display()
         ));
     }
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    // The target, and every directory `write` would create on the way: `.goose/x/../../out`
-    // creates `.goose/x` although the file lands outside. Directories that already exist,
-    // also reached through `..` from one that doesn't yet, are only passed through.
-    let mut prefix = PathBuf::new();
-    let mut checked = Vec::new();
-    for component in path.components() {
-        prefix.push(component);
-        let real = resolved(&prefix);
-        if prefix == path || std::fs::symlink_metadata(&real).is_err() {
-            checked.push(real);
-        }
+    let real = resolved(path);
+    if !is_inside(&real, cwd) {
+        return Some(format!(
+            "{} was not written: while {SANDBOX_COMMAND_KEY} is set, files are only written \
+             inside the working directory {}",
+            path.display(),
+            cwd.display()
+        ));
     }
-    let protected = protected_entries(cwd);
-    for real in checked {
-        if !is_inside(&real, cwd) {
-            return Some(format!(
-                "{} was not written: while {SANDBOX_COMMAND_KEY} is set, files are only written \
-                 inside the working directory {}",
-                path.display(),
-                cwd.display()
-            ));
-        }
-        let target = comparable(&real);
-        if let Some((protected, _)) = protected.iter().find(|(_, real)| target.starts_with(real)) {
-            return Some(format!(
-                "{} is read-only while {SANDBOX_COMMAND_KEY} is set: goose loads {} outside the sandbox",
-                path.display(),
-                protected.display()
-            ));
-        }
+    let target = comparable(&real);
+    let protected = protected_entries(cwd)
+        .into_iter()
+        .find(|(_, real)| target.starts_with(real))
+        .map(|(path, _)| path)
+        .or_else(|| loaded_dir(&real, cwd));
+    if let Some(protected) = protected {
+        return Some(format!(
+            "{} is read-only while {SANDBOX_COMMAND_KEY} is set: goose or git load {} outside the sandbox",
+            path.display(),
+            protected.display()
+        ));
     }
-    hard_link_refusal(&path)
+    hard_link_refusal(&real)
+}
+
+fn loaded_dir(real: &Path, cwd: &Path) -> Option<PathBuf> {
+    let cwd = resolved(cwd);
+    real.ancestors()
+        .take_while(|dir| comparable(dir) != comparable(&cwd))
+        .find(|dir| {
+            LOADED_DIRS
+                .iter()
+                .any(|name| comparable(dir).ends_with(name))
+        })
+        .map(Path::to_path_buf)
 }
 
 /// Whether `real`, already resolved, is somewhere below `cwd`.
@@ -222,7 +213,7 @@ fn hard_link_refusal(_path: &Path) -> Option<String> {
 /// lexically through the directories a write would create. Neither a link in the workspace
 /// (also one to a file not created yet) nor a missing directory can then alias a protected
 /// path.
-fn resolved(path: &Path) -> PathBuf {
+pub(super) fn resolved(path: &Path) -> PathBuf {
     resolved_within(path, 0)
 }
 
@@ -319,18 +310,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_start_directory_is_protected_when_a_session_can_write_to_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().canonicalize().unwrap();
-        let started = repo.join("sub");
-        std::fs::create_dir_all(started.join("deeper")).unwrap();
-        assert!(start_dir_paths(&started, &repo).contains(&started.join(".agents")));
-        for cwd in [&started, &started.join("deeper")] {
-            assert!(start_dir_paths(&started, cwd).is_empty());
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_link_in_the_workspace_is_noticed_on_the_way() {
@@ -391,6 +370,48 @@ mod tests {
         std::os::unix::fs::symlink(root.join("loop-b"), root.join("loop-a")).unwrap();
         std::os::unix::fs::symlink(root.join("loop-a"), root.join("loop-b")).unwrap();
         let _ = resolved(&root.join("loop-a"));
+    }
+
+    #[test]
+    fn directories_goose_or_git_load_are_found_at_any_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        // The names count below the working directory, not above it.
+        let cwd = dir.path().canonicalize().unwrap().join(".agents/work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        for (file, loaded) in [
+            (".git", ".git"),
+            ("vendor/lib/.git/config", "vendor/lib/.git"),
+            ("pkg/.agents/plugins/x/.mcp.json", "pkg/.agents"),
+            ("pkg/.goose/recipes/x.yaml", "pkg/.goose"),
+            ("pkg/.config/goose/config.yaml", "pkg/.config/goose"),
+            ("pkg/.claude/agents/x.md", "pkg/.claude/agents"),
+        ] {
+            assert_eq!(
+                loaded_dir(&cwd.join(file), &cwd),
+                Some(cwd.join(loaded)),
+                "{file}"
+            );
+        }
+        for file in [
+            ".gitignore",
+            ".github/workflows/ci.yml",
+            ".goosehints",
+            ".claude/settings.json",
+            "agents/x.md",
+        ] {
+            assert_eq!(loaded_dir(&cwd.join(file), &cwd), None, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_directory_without_its_own_repository_protects_the_git_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        assert!(protected_paths(&repo).contains(&repo.join(".git")));
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        assert!(!protected_paths(&repo).contains(&repo.join(".git")));
+        assert!(protected_paths(&repo.join("src")).contains(&repo.join("src/.git")));
     }
 
     #[test]

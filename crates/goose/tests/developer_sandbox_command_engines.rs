@@ -183,6 +183,27 @@ async fn launcher_case(project: &Path, command: &[&str], status: &[&str]) {
         .await;
         assert!(!project.join(planted).exists(), "planted {planted}");
     }
+
+    // A subdirectory has no `.git` of its own: git still works there, and a `.git` file that
+    // names another git directory can't be planted.
+    let repo = project.join("repo");
+    let sub = repo.join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let out = run(&sub, "git status --short && echo clean").await;
+    assert!(out.sandboxed, "{out:?}");
+    assert!(
+        out.stdout.contains("clean"),
+        "git in a subdirectory: {out:?}"
+    );
+    attempt(&sub, "echo 'gitdir: ../evil' > .git").await;
+    let planted = std::fs::read_to_string(sub.join(".git")).unwrap_or_default();
+    assert!(!planted.contains("evil"), "planted a .git file");
 }
 
 /// Runs a command that is expected to be blocked, and checks the shell itself did run, so a
