@@ -432,12 +432,9 @@ impl HookManager {
     /// Build a manager by scanning all enabled plugins for `hooks/hooks.json`.
     pub fn load(project_root: Option<&Path>) -> Self {
         if let Some(root) = project_root {
-            crate::sandbox::note_loader_root(root);
+            crate::sandbox::note_start_dir(root);
         }
         let plugins = discover_enabled_plugins(project_root);
-        for plugin in &plugins {
-            crate::sandbox::note_loaded_dir(&plugin.root);
-        }
         Self::from_plugins(plugins)
     }
 

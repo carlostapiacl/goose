@@ -159,35 +159,6 @@ async fn fresh_headless_run_exits_before_starting_in_every_format() {
 }
 
 #[tokio::test]
-async fn plugin_directories_are_checked_before_a_session_is_stored() {
-    let mut fx = Fixture::new();
-    // `.agents` is protected as a whole; a plugin linked from elsewhere is a path of its own.
-    let outside = fx.root.join("elsewhere/unheld-plugin");
-    std::fs::create_dir_all(&outside).unwrap();
-    std::fs::create_dir_all(fx.ready.join(".agents/plugins")).unwrap();
-    std::os::unix::fs::symlink(&outside, fx.ready.join(".agents/plugins/unheld-plugin")).unwrap();
-    let status = fx.root.join("status-without-plugin");
-    std::fs::write(
-        &status,
-        HELD_STATUS.replace(
-            r#"printf '%s{"path":"%s","held":true}' "$sep" "$p""#,
-            r#"case "$p" in */unheld-plugin) h=false ;; *) h=true ;; esac
-  printf '%s{"path":"%s","held":%s}' "$sep" "$p" "$h""#,
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o755)).unwrap();
-    fx.status = status.display().to_string();
-
-    let out = fx.goose(&fx.ready, &["run", "-t", "hi", "--output-format", "json"]);
-    assert!(!out.status.success(), "{out:?}");
-    let json: serde_json::Value = serde_json::from_str(stdout(&out).trim())
-        .unwrap_or_else(|e| panic!("json output: {e}: {out:?}"));
-    assert!(refusal_reason(&json).contains("unheld-plugin"), "{json}");
-    assert!(fx.sessions().list_sessions().await.unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn resume_checks_the_saved_sessions_directory() {
     let fx = Fixture::new();
     let saved = fx

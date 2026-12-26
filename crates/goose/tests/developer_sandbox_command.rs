@@ -4,18 +4,14 @@ use goose::agents::platform_extensions::developer::shell::{
     shell_confinement, ShellOutput, ShellParams, ShellTool,
 };
 use goose::agents::platform_extensions::developer::DeveloperClient;
-use goose::agents::platform_extensions::summon::SummonClient;
-use goose::agents::platform_extensions::{PlatformExtension, PlatformExtensionContext};
+use goose::agents::platform_extensions::PlatformExtension;
 use goose::agents::ToolCallContext;
-use goose::config::GooseMode;
 use goose::sandbox::{file_write_refusal, SandboxMode};
-use goose::session::{SessionManager, SessionType};
 use rmcp::model::CallToolResult;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -39,18 +35,15 @@ async fn sandbox_command_contract() {
     // Every launcher below reports all of its protected paths held unless a case says otherwise.
     let held = status_script(&root, "held-status", "", "", "");
     set("GOOSE_SANDBOX_STATUS_COMMAND", &[&held]);
-    launcher_receives_the_contract(&work).await;
+    launcher_receives_the_contract(&root, &work).await;
     file_tools_keep_protected_paths(&root, &work);
     file_tools_refuse_through_the_tool(&work).await;
     file_tools_with_a_sandbox(&root.join("sandboxed")).await;
-    a_delegate_keeps_its_parents_recipes(&root).await;
-    failed_probe_refuses_until_fixed(&work).await;
-    a_missing_launcher_script_cant_be_written(&root, &work).await;
-    a_delegate_cant_bring_its_own_launcher_file(&root).await;
-    code_in_a_directory_or_behind_a_link_is_protected(&root).await;
+    failed_probe_refuses_until_fixed(&root, &work).await;
+    a_launcher_in_the_working_directory_refuses(&root, &work).await;
     unusable_settings_refuse(&work).await;
-    status_command_decides(&work, &held).await;
-    probe_timeout_stops_the_launcher_tree(&work.join("slow")).await;
+    status_command_decides(&root, &work, &held).await;
+    probe_timeout_stops_the_launcher_tree(&root, &work.join("slow")).await;
     unset();
     assert_eq!(
         file_write_refusal(&work.join(".git/hooks/pre-commit"), &work),
@@ -68,6 +61,7 @@ fn file_tools_keep_protected_paths(root: &Path, work: &Path) {
     // A second name for a protected file.
     std::fs::write(work.join(".git/config"), "[core]\n").unwrap();
     std::fs::hard_link(work.join(".git/config"), work.join("config-alias")).unwrap();
+    std::os::unix::fs::symlink(root, work.join("link-out")).unwrap();
     for path in [
         root.join("goose-root/config/config.yaml"),
         work.join(".git/hooks/pre-commit"),
@@ -77,7 +71,11 @@ fn file_tools_keep_protected_paths(root: &Path, work: &Path) {
         work.join("new/../.git/config"),
         // `write` would create `.goose/x` on the way, though the file lands outside it.
         work.join(".goose/x/../../out.txt"),
-        work.join("recording-sandbox"),
+        root.join("outside.txt"),
+        work.join("../outside.txt"),
+        work.join("missing/../../outside.txt"),
+        work.join("link-out/outside.txt"),
+        root.join("work-other/outside.txt"),
     ] {
         assert!(
             file_write_refusal(&path, work).is_some(),
@@ -168,152 +166,6 @@ async fn readonly_file_reports_the_cause(dir: &Path) {
         format!("{readonly:?}").contains("Permission denied"),
         "{readonly:?}"
     );
-}
-
-/// A delegate can work in a subdirectory, and goose reloads its parent's recipes afterwards.
-async fn a_delegate_keeps_its_parents_recipes(root: &Path) {
-    let project = root.join("parent-project");
-    let recipe = project.join(".goose/recipes/task.yaml");
-    std::fs::create_dir_all(recipe.parent().unwrap()).unwrap();
-    std::fs::create_dir_all(project.join("src")).unwrap();
-    std::fs::write(&recipe, "title: Task\ndescription: d\nprompt: Run\n").unwrap();
-    let delegated = delegate_in(root, &project, "src").await;
-    assert_ne!(delegated.is_error, Some(true), "{delegated:?}");
-
-    for path in [&recipe, &project.join(".claude/agents/reviewer.md")] {
-        let write = write_tool(&project.join("src"), path.to_str().unwrap()).await;
-        assert_eq!(write.is_error, Some(true), "{write:?}");
-    }
-    let write = write_tool(&project.join("src"), "main.rs").await;
-    assert_eq!(write.is_error, Some(false), "{write:?}");
-}
-
-/// The next check would run what the model wrote as the launcher.
-async fn a_missing_launcher_script_cant_be_written(root: &Path, work: &Path) {
-    let previous = std::env::var_os("GOOSE_SANDBOX_COMMAND");
-    let adapter = root.join("tools/adapter.sh");
-    set(
-        "GOOSE_SANDBOX_COMMAND",
-        &["/bin/sh", adapter.to_str().unwrap()],
-    );
-    let write = write_tool(work, adapter.to_str().unwrap()).await;
-    assert_eq!(write.is_error, Some(true), "{write:?}");
-    assert!(!adapter.exists());
-    match previous {
-        Some(value) => std::env::set_var("GOOSE_SANDBOX_COMMAND", value),
-        None => std::env::remove_var("GOOSE_SANDBOX_COMMAND"),
-    }
-}
-
-/// The model picks a delegate's directory and could write the launcher's file there before.
-async fn a_delegate_cant_bring_its_own_launcher_file(root: &Path) {
-    let previous = std::env::var_os("GOOSE_SANDBOX_COMMAND");
-    let project = root.join("delegating");
-    std::fs::create_dir_all(project.join("child")).unwrap();
-    let project = project.as_path();
-    let fixed = root.join("fixed-adapter.sh");
-    std::fs::write(&fixed, "").unwrap();
-    std::fs::write(project.join("adapter.sh"), "").unwrap();
-    for (adapter, planted, refused) in [
-        (fixed.to_str().unwrap(), false, false),
-        ("{cwd}/adapter.sh", false, true),
-        ("{cwd}/adapter.sh", true, true),
-    ] {
-        set("GOOSE_SANDBOX_COMMAND", &["/bin/sh", adapter]);
-        if planted {
-            let write = write_tool(project, "child/adapter.sh").await;
-            assert_eq!(write.is_error, Some(false), "{write:?}");
-        }
-        for (dir, refused) in [("child", refused), (".", false)] {
-            let result = delegate_in(root, project, dir).await;
-            assert_eq!(
-                result.is_error == Some(true),
-                refused,
-                "{adapter} in {dir}: {result:?}"
-            );
-            assert!(
-                !refused || format!("{result:?}").contains("the sandbox launcher would load"),
-                "{result:?}"
-            );
-        }
-    }
-    match previous {
-        Some(value) => std::env::set_var("GOOSE_SANDBOX_COMMAND", value),
-        None => std::env::remove_var("GOOSE_SANDBOX_COMMAND"),
-    }
-}
-
-/// An interpreter can run a directory, and a plugin's hook can be a link to the workspace.
-async fn code_in_a_directory_or_behind_a_link_is_protected(root: &Path) {
-    let previous = std::env::var_os("GOOSE_SANDBOX_COMMAND");
-    let app = root.join("app");
-    let project = root.join("linking");
-    let hooks = project.join(".agents/plugins/demo/hooks");
-    for dir in [&app, &hooks] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    std::fs::write(app.join("__main__.py"), "").unwrap();
-    std::fs::write(project.join("check.py"), "").unwrap();
-    std::fs::write(hooks.join("hooks.json"), r#"{"hooks": {}}"#).unwrap();
-    std::os::unix::fs::symlink(project.join("check.py"), hooks.join("check.py")).unwrap();
-    set(
-        "GOOSE_SANDBOX_COMMAND",
-        &["/usr/bin/env", app.to_str().unwrap()],
-    );
-    goose::hooks::HookManager::load(Some(&project));
-    for path in [app.join("__main__.py"), project.join("check.py")] {
-        let write = write_tool(&project, path.to_str().unwrap()).await;
-        assert_eq!(write.is_error, Some(true), "{}: {write:?}", path.display());
-    }
-    let write = write_tool(&project, "main.py").await;
-    assert_eq!(write.is_error, Some(false), "{write:?}");
-    // A script imports the modules next to it.
-    let script = root.join("script/adapter.py");
-    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
-    std::fs::write(&script, "").unwrap();
-    set(
-        "GOOSE_SANDBOX_COMMAND",
-        &["/usr/bin/env", script.to_str().unwrap()],
-    );
-    let write = write_tool(&project, "../script/helper.py").await;
-    assert_eq!(write.is_error, Some(true), "{write:?}");
-    match previous {
-        Some(value) => std::env::set_var("GOOSE_SANDBOX_COMMAND", value),
-        None => std::env::remove_var("GOOSE_SANDBOX_COMMAND"),
-    }
-}
-
-async fn delegate_in(root: &Path, project: &Path, dir: &str) -> CallToolResult {
-    let manager = Arc::new(SessionManager::new(root.join("sessions")));
-    let parent = manager
-        .create_session(
-            project.to_path_buf(),
-            "Parent".to_string(),
-            SessionType::User,
-            GooseMode::Auto,
-        )
-        .await
-        .unwrap();
-    let client = SummonClient::new(PlatformExtensionContext {
-        providers: Default::default(),
-        session_manager: manager,
-        scheduler: None,
-    })
-    .unwrap();
-    let ctx = ToolCallContext::new(parent.id, Some(project.to_path_buf()), None);
-    let args = serde_json::json!({
-        "instructions": "Run", "provider": "openai", "model": "test-model",
-        "extensions": [], "working_dir": dir
-    });
-    client
-        .call_tool(
-            &ctx,
-            "delegate",
-            args.as_object().cloned(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap()
 }
 
 async fn write_tool(dir: &Path, path: &str) -> CallToolResult {
@@ -416,9 +268,9 @@ async fn unconfigured_runs_directly(root: &Path, work: &Path) {
     std::fs::remove_file(&config).unwrap();
 }
 
-async fn launcher_receives_the_contract(work: &Path) {
+async fn launcher_receives_the_contract(root: &Path, work: &Path) {
     let launcher = script(
-        work,
+        root,
         "recording-sandbox",
         r#"echo "$*" >> "$GOOSE_SANDBOX_CWD/calls.txt"
 printf '%s\n' "$@" > "$GOOSE_SANDBOX_CWD/argv.txt"
@@ -443,7 +295,7 @@ exec "$@""#,
 
     let readonly = std::fs::read_to_string(work.join("readonly.txt")).unwrap();
     let readonly: Vec<PathBuf> = std::env::split_paths(readonly.trim_end()).collect();
-    for protected in [work.join(".git/hooks"), PathBuf::from(&launcher)] {
+    for protected in [work.join(".git/hooks"), root.join("goose-root/config")] {
         assert!(
             readonly.contains(&protected),
             "{} not protected",
@@ -466,9 +318,9 @@ exec "$@""#,
     assert_eq!(status.covers, vec!["shell"]);
 }
 
-async fn failed_probe_refuses_until_fixed(work: &Path) {
+async fn failed_probe_refuses_until_fixed(root: &Path, work: &Path) {
     let marker = work.join("ran-unconfined");
-    let failing = script(work, "broken-sandbox", "echo 'kernel too old' >&2\nexit 78");
+    let failing = script(root, "broken-sandbox", "echo 'kernel too old' >&2\nexit 78");
     set("GOOSE_SANDBOX_COMMAND", &[&failing]);
     let out = run(work, &touch(&marker)).await;
     assert!(!out.sandboxed);
@@ -476,10 +328,47 @@ async fn failed_probe_refuses_until_fixed(work: &Path) {
     assert!(!marker.exists(), "command ran after a failed probe");
 
     // A refusal is not cached: fixing the launcher works without restarting goose.
-    script(work, "broken-sandbox", "exec \"$@\"");
+    script(root, "broken-sandbox", "exec \"$@\"");
     let out = run(work, "echo fixed").await;
     assert!(out.sandboxed, "{out:?}");
     assert_eq!(out.stdout.trim(), "fixed");
+}
+
+/// A command could rewrite a launcher it can reach, and the next one would run through it.
+async fn a_launcher_in_the_working_directory_refuses(root: &Path, work: &Path) {
+    let marker = work.join("ran-unconfined");
+    let inside = script(work, "project-sandbox", "exec \"$@\"");
+    let linked = root.join("linked-sandbox");
+    std::os::unix::fs::symlink(&inside, &linked).unwrap();
+    let not_yet = work.join("adapter.sh").display().to_string();
+    for command in [
+        vec![inside.as_str()],
+        vec![linked.to_str().unwrap()],
+        vec!["/bin/sh", &inside],
+        vec!["/bin/sh", &not_yet],
+    ] {
+        set("GOOSE_SANDBOX_COMMAND", &command);
+        let out = run(work, &touch(&marker)).await;
+        assert!(!out.sandboxed, "{command:?}: {out:?}");
+        assert!(
+            out.stderr.contains("is inside the working directory"),
+            "{command:?}: {out:?}"
+        );
+        assert!(!marker.exists(), "{command:?} ran");
+        let write = write_tool(work, "adapter.sh").await;
+        assert_eq!(write.is_error, Some(true), "{command:?}: {write:?}");
+    }
+
+    // The same launcher is usable where the session can't reach it.
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    set("GOOSE_SANDBOX_COMMAND", &[&inside]);
+    let out = run(&elsewhere, "echo confined").await;
+    assert!(out.sandboxed, "{out:?}");
+    let write = write_tool(&elsewhere, &inside).await;
+    assert_eq!(write.is_error, Some(true), "{write:?}");
+    let write = write_tool(&elsewhere, "note.txt").await;
+    assert_eq!(write.is_error, Some(false), "{write:?}");
 }
 
 async fn unusable_settings_refuse(work: &Path) {
@@ -510,10 +399,10 @@ async fn unusable_settings_refuse(work: &Path) {
     }
 }
 
-async fn status_command_decides(work: &Path, held: &str) {
+async fn status_command_decides(root: &Path, work: &Path, held: &str) {
     let marker = work.join("ran-unconfined");
-    let pass = script(work, "pass-sandbox", "exec \"$@\"");
-    let named = status_script(work, "named-status", "landlock", "", "");
+    let pass = script(root, "pass-sandbox", "exec \"$@\"");
+    let named = status_script(root, "named-status", "landlock", "", "");
     set("GOOSE_SANDBOX_COMMAND", &[&pass]);
     set("GOOSE_SANDBOX_STATUS_COMMAND", &[&named]);
     let confinement = shell_confinement(Some(work)).await;
@@ -522,7 +411,7 @@ async fn status_command_decides(work: &Path, held: &str) {
     assert!(confinement.notes.is_empty(), "{confinement:?}");
 
     // The launcher runs, but can't keep the repository's hooks read-only.
-    let unheld = status_script(work, "unheld-status", "landlock", "*/.git/hooks", "");
+    let unheld = status_script(root, "unheld-status", "landlock", "*/.git/hooks", "");
     set("GOOSE_SANDBOX_STATUS_COMMAND", &[&unheld]);
     let out = run(work, &touch(&marker)).await;
     let hooks = work.join(".git/hooks").display().to_string();
@@ -535,7 +424,7 @@ async fn status_command_decides(work: &Path, held: &str) {
 
     // Held, at a cost the launcher names: it runs, and the cost is reported.
     let costly = status_script(
-        work,
+        root,
         "costly-status",
         "landlock",
         "",
@@ -544,17 +433,9 @@ async fn status_command_decides(work: &Path, held: &str) {
     set("GOOSE_SANDBOX_STATUS_COMMAND", &[&costly]);
     let confinement = shell_confinement(Some(work)).await;
     assert!(confinement.active, "{confinement:?}");
-    // The workspaces of the earlier cases are still protected, so each one's hooks are named too.
-    let cost = "/.git/hooks: no new entries in its parent";
-    assert!(
-        confinement
-            .notes
-            .contains(&format!("{hooks}: no new entries in its parent")),
-        "{confinement:?}"
-    );
-    assert!(
-        confinement.notes.iter().all(|note| note.ends_with(cost)),
-        "{confinement:?}"
+    assert_eq!(
+        confinement.notes,
+        [format!("{hooks}: no new entries in its parent")]
     );
     assert!(confinement
         .summary()
@@ -562,7 +443,7 @@ async fn status_command_decides(work: &Path, held: &str) {
 
     // Same launcher, already known to work: another status command is checked anew.
     let inactive = script(
-        work,
+        root,
         "inactive-status",
         "echo '{\"confinement\":{\"active\":false}}'",
     );
@@ -573,7 +454,7 @@ async fn status_command_decides(work: &Path, held: &str) {
 
     // A status command that fails gives its reason, not only its exit code.
     let failing = script(
-        work,
+        root,
         "failing-status",
         "echo 'policy file missing' >&2\nexit 3",
     );
@@ -603,12 +484,12 @@ async fn status_command_decides(work: &Path, held: &str) {
 /// A launcher that hangs is stopped with everything it started once the command's own
 /// timeout runs out, whether it waits for its child or exits and leaves the child holding
 /// its output open.
-async fn probe_timeout_stops_the_launcher_tree(project: &Path) {
+async fn probe_timeout_stops_the_launcher_tree(root: &Path, project: &Path) {
     std::fs::create_dir_all(project).unwrap();
     for (name, last_line) in [("waiting-sandbox", "wait"), ("leaving-sandbox", "exit 0")] {
         let pid_file = project.join(format!("{name}.pid"));
         let hanging = script(
-            project,
+            root,
             name,
             &format!(
                 "sh -c 'echo $$ > {}; exec sleep 60' &\n{last_line}",

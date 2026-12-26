@@ -15,7 +15,7 @@ use std::path::Path;
 pub use confinement::{Confinement, SandboxMode};
 pub(crate) use launcher::Launcher;
 pub use paths::file_write_refusal;
-pub(crate) use paths::{delegate_dir_refusal, note_delegate, note_loaded_dir, note_loader_root};
+pub(crate) use paths::note_start_dir;
 pub(crate) use settings::requested;
 
 use launcher::{expand, launcher_env};
@@ -59,7 +59,10 @@ where
         Err(reason) => return Plan::Refuse(Confinement::refused(reason)),
         Ok(Some(config)) => config,
     };
-    let readonly = protected_paths(&config, cwd);
+    if let Err(reason) = config.check_outside(cwd) {
+        return Plan::Refuse(Confinement::refused(reason));
+    }
+    let readonly = protected_paths(cwd);
     let env = match launcher_env(cwd, &readonly) {
         Ok(env) => env,
         Err(reason) => return Plan::Refuse(Confinement::refused(reason)),

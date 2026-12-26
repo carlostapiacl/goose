@@ -1,7 +1,8 @@
 //! Reading `GOOSE_SANDBOX_COMMAND` and `GOOSE_SANDBOX_STATUS_COMMAND` from goose's config.
 
-use std::path::Path;
+use std::path::{Component, Path};
 
+use super::paths::passes_through;
 use super::{
     CWD_PLACEHOLDER, READONLY_FLAG_PLACEHOLDER, SANDBOX_COMMAND_KEY, SANDBOX_STATUS_COMMAND_KEY,
 };
@@ -12,6 +13,49 @@ use crate::config::{Config, ConfigError};
 pub(super) struct SandboxConfig {
     pub(super) command: Vec<String>,
     pub(super) status_command: Option<Vec<String>>,
+}
+
+impl SandboxConfig {
+    /// The launcher runs outside the sandbox, so a command could rewrite any part of it that is
+    /// in the directory it works in.
+    pub(super) fn check_outside(&self, cwd: &Path) -> Result<(), String> {
+        for (key, argv) in [
+            (SANDBOX_COMMAND_KEY, Some(&self.command)),
+            (SANDBOX_STATUS_COMMAND_KEY, self.status_command.as_ref()),
+        ] {
+            let Some(argv) = argv else { continue };
+            if let Some(arg) = argv.iter().find(|arg| names_part_of(arg, cwd)) {
+                return Err(format!(
+                    "{key}: {arg} is inside the working directory {}, or reached through it, and \
+                     a command could change it there; keep the launcher and its files outside",
+                    cwd.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn names_part_of(arg: &str, cwd: &Path) -> bool {
+    let Some(value) = argument_value(arg) else {
+        return false;
+    };
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return passes_through(path, cwd);
+    }
+    // A word (`run`) is a subcommand even when the workspace has a file with that name.
+    let is_word = path.components().count() < 2 && path.extension().is_none();
+    !is_word && std::fs::symlink_metadata(cwd.join(path)).is_ok()
+}
+
+/// What an argument can name a file with: all of it, or the value of a `--flag=value`.
+fn argument_value(arg: &str) -> Option<&str> {
+    if arg.starts_with('-') {
+        arg.split_once('=').map(|(_, value)| value)
+    } else {
+        Some(arg)
+    }
 }
 
 /// `Ok(None)` when unset. Anything set but unusable is an error, so the caller refuses.
@@ -57,6 +101,7 @@ fn read_argv(config: &Config, key: &str) -> Result<Option<Vec<String>>, String> 
         )),
         Ok(argv) => validate_argv(key, argv)
             .and_then(|argv| resolve_program(key, argv))
+            .and_then(|argv| check_arguments(key, argv))
             .map(Some),
     }
 }
@@ -81,6 +126,30 @@ fn check_program_path(key: &str, program: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A path that depends on the working directory would be another file for a delegate, which can
+/// work in a subdirectory its parent wrote.
+fn check_arguments(key: &str, argv: Vec<String>) -> Result<Vec<String>, String> {
+    let relative = |arg: &str| {
+        argument_value(arg)
+            .and_then(|value| Path::new(value).components().next())
+            .is_some_and(|first| matches!(first, Component::CurDir | Component::ParentDir))
+    };
+    let below_cwd = |arg: &str| {
+        arg.split(CWD_PLACEHOLDER).skip(1).any(|rest| {
+            rest.starts_with(|c: char| {
+                std::path::is_separator(c) || c.is_alphanumeric() || "._-".contains(c)
+            })
+        })
+    };
+    match argv.iter().find(|arg| relative(arg) || below_cwd(arg)) {
+        Some(arg) => Err(format!(
+            "{key}: {arg} depends on the working directory; use an absolute path, or \
+             {CWD_PLACEHOLDER} alone for the directory itself"
+        )),
+        None => Ok(argv),
+    }
 }
 
 fn resolve_program(key: &str, mut argv: Vec<String>) -> Result<Vec<String>, String> {
@@ -123,6 +192,82 @@ mod tests {
         assert!(check_program_path("K", "bin/sandbox").is_err());
         assert!(check_program_path("K", "{cwd}/sandbox").is_err());
         assert!(check_program_path("K", "{readonly:--x}").is_err());
+    }
+
+    #[test]
+    fn arguments_never_depend_on_the_working_directory() {
+        let check = |arg: &str| check_arguments("K", vec!["box".into(), arg.into()]);
+        for arg in [
+            "{cwd}/adapter.mjs",
+            "--config={cwd}/policy.json",
+            "{cwd}/../adapter.mjs",
+            "{cwd}-policy.json",
+            "./run",
+            "../adapter.mjs",
+            "--config=../policy.json",
+            ".",
+        ] {
+            assert!(check(arg).is_err(), "{arg}");
+        }
+        for arg in [
+            "--",
+            "run",
+            "{cwd}",
+            "--write={cwd}",
+            "--volume={cwd}:/work",
+            "(allow file-write* (subpath \"{cwd}\"))",
+            "{readonly:--deny}",
+            "/opt/box/policy.json",
+            "exec bwrap --bind / / \"$@\"",
+        ] {
+            assert!(check(arg).is_ok(), "{arg}");
+        }
+    }
+
+    #[test]
+    fn a_launcher_in_the_working_directory_is_unusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join("tools")).unwrap();
+        for name in ["run", "adapter.mjs", "tools/adapter.mjs"] {
+            std::fs::write(work.join(name), "").unwrap();
+        }
+        let text = |path: std::path::PathBuf| path.to_str().unwrap().to_string();
+        let usable = |argv: Vec<String>, status: Option<Vec<String>>| {
+            SandboxConfig {
+                command: argv,
+                status_command: status,
+            }
+            .check_outside(&work)
+            .is_ok()
+        };
+        let node = || text(root.join("bin/node"));
+        for arg in [
+            text(work.join("adapter.mjs")),
+            text(work.join("not-there-yet")),
+            text(work.join("tools")),
+            format!("--config={}", text(work.join("policy.json"))),
+            "adapter.mjs".into(),
+            "tools/adapter.mjs".into(),
+        ] {
+            assert!(!usable(vec![node(), arg.clone()], None), "{arg}");
+            assert!(
+                !usable(vec![node()], Some(vec![node(), arg.clone()])),
+                "{arg}"
+            );
+        }
+        assert!(!usable(vec![text(work.join("box"))], None));
+        for arg in [
+            "run".into(),
+            "elsewhere.mjs".into(),
+            "{cwd}".into(),
+            "--".into(),
+            text(work.clone()),
+            text(root.join("adapter.mjs")),
+        ] {
+            assert!(usable(vec![node(), arg.clone()], None), "{arg}");
+        }
     }
 
     #[cfg(unix)]

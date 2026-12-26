@@ -26,7 +26,7 @@ pub(super) fn expand(argv: &[String], cwd: &Path, readonly: &[PathBuf]) -> Vec<O
 }
 
 /// Joins on the OS string, so a non-UTF-8 directory reaches the launcher unchanged.
-pub(super) fn with_cwd(arg: &str, cwd: &Path) -> OsString {
+fn with_cwd(arg: &str, cwd: &Path) -> OsString {
     let mut expanded = OsString::new();
     for (index, part) in arg.split(CWD_PLACEHOLDER).enumerate() {
         if index > 0 {
@@ -37,7 +37,7 @@ pub(super) fn with_cwd(arg: &str, cwd: &Path) -> OsString {
     expanded
 }
 
-pub(super) fn readonly_flag(arg: &str) -> Option<&str> {
+fn readonly_flag(arg: &str) -> Option<&str> {
     let (prefix, suffix) = READONLY_FLAG_PLACEHOLDER;
     arg.strip_prefix(prefix)?
         .strip_suffix(suffix)
