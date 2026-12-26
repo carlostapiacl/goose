@@ -146,23 +146,19 @@ jobs:
           expect_failure --test developer_sandbox_command
           sed -i 's/cwd\.join(path)\.is_file()/false/' crates/goose/src/sandbox/settings.rs
           expect_failure --lib -- a_launcher_in_the_working_directory_is_unusable
-          sed -i 's/let loaded = loaded_dir(&resolved(dir), parent)?;/let loaded = loaded_dir(\&resolved(dir), if true { dir } else { parent })?;/' crates/goose/src/sandbox/paths.rs
-          expect_failure --test developer_sandbox_command
           sed -i 's/if self.mode == SandboxMode::Off {/if true {/' crates/goose/src/sandbox/confinement.rs
           expect_failure --test acp_sandbox_command_test -- a_session_on_an_acp_agent
           else
-          sed -i 's/dir\.canonicalize()\.is_ok_and(|real| real == dir)/dir.exists()/' crates/goose/src/sandbox/paths.rs
-          expect_failure --test developer_sandbox_command
           sed -i 's/\.to_lowercase()\.to_uppercase()\.to_lowercase()/.to_lowercase()/' crates/goose/src/sandbox/paths.rs
           expect_failure --lib -- other_spellings_of_a_loaded_directory
           sed -i 's/if !requested() {/if true {/' crates/goose/src/sandbox/recipes.rs
           expect_failure --test developer_sandbox_command
-          sed -i 's/if !requested() {/if true {/' crates/goose/src/sandbox/recipes.rs
+          sed -i 's/ \&\& crate::sandbox::requested() {/ \&\& false {/' crates/goose/src/agents/schedule_tool.rs
           expect_failure --test schedule_sandbox
+          sed -i 's/(!own \&\& super::requested())/(false \&\& !own)/' crates/goose/src/sandbox/paths.rs
+          expect_failure --test developer_sandbox_command
           sed -i 's/entry\.runs_own_tool_loop()\.then(/(false \&\& entry.runs_own_tool_loop()).then(/' crates/goose/src/sandbox/recipes.rs
           expect_failure --test developer_sandbox_command
-          perl -0pi -e 's/restrict_to_user_setup\(&mut recipe\)\s*\.await\s*\.map_err\(\|e\| anyhow!\(e\)\)\?;/let _ = &mut recipe;/' crates/goose/src/scheduler/full.rs
-          expect_failure --test schedule_sandbox
           fi
 
   upstream-rust-ci:

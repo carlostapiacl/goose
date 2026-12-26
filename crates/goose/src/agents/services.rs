@@ -510,10 +510,7 @@ impl StateMachineServices {
             .collect();
         let set = ExtensionSet::new(&session.id, Some(session.working_dir.clone()), extensions)?
             .with_container(session.container.clone());
-        Ok(self
-            .resolve_tools(&set)
-            .await
-            .for_delegate(session.session_type == crate::session::SessionType::SubAgent))
+        Ok(self.resolve_tools(&set).await)
     }
 
     pub async fn apply_extension_mutation(

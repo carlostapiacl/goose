@@ -152,32 +152,18 @@ pub fn file_write_refusal(path: &Path, cwd: &Path) -> Option<String> {
     hard_link_refusal(&real)
 }
 
-/// The model picks where a delegate works. In one of the directories goose or git load from, the
-/// delegate could write there as in any working directory.
-pub(crate) fn delegate_dir_refusal(dir: &Path, parent: &Path) -> Option<String> {
-    if !super::requested() {
-        return None;
-    }
-    let loaded = loaded_dir(&resolved(dir), parent)?;
-    Some(format!(
-        "a delegate can't work in {} while {SANDBOX_COMMAND_KEY} is set: goose or git load {} \
-         outside the sandbox",
-        dir.display(),
-        loaded.display()
-    ))
-}
-
-/// goose resolves a delegate's directory when it creates it. The parent's shell can put a link
-/// there afterwards, which would let the delegate write wherever it leads.
-pub(crate) fn delegate_dir_moved(dir: &Path) -> Option<String> {
-    if !super::requested() || dir.canonicalize().is_ok_and(|real| real == dir) {
-        return None;
-    }
-    Some(format!(
-        "the delegate's directory {} is gone or is now a link, so it can't work there while \
-         {SANDBOX_COMMAND_KEY} is set; start a new delegate",
-        dir.display()
-    ))
+/// A delegate works where its session does: the shell could replace a directory below it with a
+/// link, and the delegate would write wherever that leads.
+pub(crate) fn delegate_dir_refusal(dir: &Path, session_dir: &Path) -> Option<String> {
+    let own = dir == session_dir || session_dir.canonicalize().is_ok_and(|own| own == dir);
+    (!own && super::requested()).then(|| {
+        format!(
+            "a delegate can't work in {} while {SANDBOX_COMMAND_KEY} is set: it works in the \
+             session's directory, {}",
+            dir.display(),
+            session_dir.display()
+        )
+    })
 }
 
 fn loaded_dir(real: &Path, cwd: &Path) -> Option<PathBuf> {

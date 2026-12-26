@@ -391,18 +391,19 @@ With a sandbox set, the `write` and `edit` tools, which run inside goose, only w
 
 The protected paths are where goose or git later load code or config from outside the sandbox:
 
-- in the working directory: `.goose`, `.agents`, `.config/goose`, `.claude/agents`, and git's `hooks`, `config`, `config.worktree` and, if it exists, `commondir`, also when they belong to the repository around it or to a linked worktree (with the `.git` file that points to them). In a directory that isn't in a repository, `.git` itself, so `git init` and `git clone` into it fail in the shell
+- in the working directory: `.goose`, `.agents`, `.config/goose`, `.claude/agents`, and git's `hooks`, `config`, `config.worktree` and, if it exists, `commondir`, also when they belong to the repository around it or to a linked worktree (with the `.git` file that points to them). In a directory that isn't in a repository, `.git` itself, so `git init` and `git clone` into it fail in the shell. So do commands that change `.git/config`, such as `git remote add` and `git push -u`
 - goose's own: its config directory and config files, saved sessions, `schedule.json`, `scheduled_recipes`, the global plugin and agent directories, and the global recipe directories (including `GOOSE_RECIPE_PATH`)
 
 The launcher gets them as arguments, where `{readonly:--deny-write}` becomes `--deny-write <path>` once per path and `{readonly}` the bare paths, and in its environment as `GOOSE_SANDBOX_READONLY` (a `:`-separated list), with the directory in `GOOSE_SANDBOX_CWD`.
 
-Extensions, `retry` commands and agents run outside the launcher, so with a sandbox set a recipe that goose delegates to or schedules only uses what you set up. This applies wherever the recipe is and whoever wrote it, also to `goose schedule add`; recipes you run with `goose run` are not limited.
+A sandbox also limits what the model can start through goose:
 
-- Its extensions must be enabled already, in the session that delegates or, for a scheduled recipe, in your config. goose starts your version of each, not the one in the recipe.
-- It can't have `retry`.
-- Neither the recipe nor the model can select a provider that runs its own commands (such as `claude-acp`), unless it is the one you use.
+- **Scheduled recipes:** it can't create, run or unpause one. You still can, with `goose schedule`. Those run as you wrote them, so keep the recipe and the files it includes outside the project.
+- **Delegates:** they work in the session's directory, not in one the model picks. A recipe it delegates to can't have `retry` and only uses extensions enabled in the session, with your configuration of them. A delegate can't switch to a provider that runs its own commands (such as `claude-acp`) unless it's the one you use.
 
-A delegate also stops when its directory is removed or replaced by a link.
+Recipes you run with `goose run` are not limited.
+
+**MCP servers run outside the launcher, in the working directory.** One that loads code from there, such as `npx some-server` (it prefers the project's `node_modules`) or `python3 -m some_server`, can load what a shell command wrote, and goose starts it again for each delegate. Give those extensions a `cwd` outside the project, or an absolute path to an installed program.
 
 Only the Developer extension's shell tool and the processes it starts run through the launcher. MCP servers, hooks, the `retry` commands of a recipe you run, CLI providers and the file tools run outside it. So does everything an ACP agent (such as `claude-acp`) runs: a session on one, or on a CLI provider with its own tools, still opens and reports `sandbox: off` with the reason. The list given to the launcher covers the working directory itself, not the same names further down (`pkg/.agents`, a submodule's git directory), nor a missing `.git/commondir`, or a missing `.git` in a subdirectory of a repository (git fails on the empty file many launchers hold them with), nor code kept elsewhere in it, such as a linked plugin or git's `core.hooksPath`: a shell command can write there, so check what it changed before you run goose or git there, or use a launcher that holds them itself. git also takes a directory with its own `HEAD`, `objects` and `refs` for a repository; `git config --global safe.bareRepository explicit` turns that off. On Windows and inside Flatpak the setting is refused for now.
 

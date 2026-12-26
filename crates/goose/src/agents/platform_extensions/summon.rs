@@ -841,7 +841,7 @@ impl SummonClient {
 
         if let Some(subagent_id) = &params.resume {
             return self
-                .resume_subagent(subagent_id, params.instructions, &session.id)
+                .resume_subagent(subagent_id, params.instructions, &session)
                 .await;
         }
         self.create_subagent(params, &session).await
@@ -851,7 +851,7 @@ impl SummonClient {
         &self,
         subagent_id: &str,
         instructions: Option<String>,
-        parent_id: &str,
+        parent: &Session,
     ) -> Result<CallToolResult, String> {
         let session_manager = &self.context.session_manager;
         let subagent = session_manager
@@ -859,13 +859,15 @@ impl SummonClient {
             .await
             .map_err(|e| format!("Failed to load subagent {subagent_id}: {e}"))?;
         if subagent.session_type != SessionType::SubAgent
-            || subagent.parent_session_id.as_deref() != Some(parent_id)
+            || subagent.parent_session_id.as_deref() != Some(parent.id.as_str())
         {
             return Err(format!(
                 "Subagent {subagent_id} does not belong to this session"
             ));
         }
-        if let Some(refusal) = crate::sandbox::delegate_dir_moved(&subagent.working_dir) {
+        if let Some(refusal) =
+            crate::sandbox::delegate_dir_refusal(&subagent.working_dir, &parent.working_dir)
+        {
             return Err(refusal);
         }
         let completed = subagent
@@ -1276,8 +1278,6 @@ impl SummonClient {
                 }
                 dir
             }
-            // Resolved like a requested one: a delegate whose directory is a link is refused.
-            None if crate::sandbox::requested() => session.working_dir.canonicalize()?,
             None => session.working_dir.clone(),
         };
 

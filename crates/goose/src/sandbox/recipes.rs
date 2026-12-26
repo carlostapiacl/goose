@@ -1,7 +1,6 @@
-//! What a recipe may start with a sandbox configured. goose starts extensions, `retry` commands
-//! and agents outside the launcher, and the model can write a recipe or pick one, so a recipe
-//! that goose delegates to or schedules only uses what the user set up. `goose run` isn't
-//! limited: there a person chose the recipe.
+//! What a delegate may start with a sandbox configured. goose starts extensions, `retry` commands
+//! and agents outside the launcher, and the model can write the recipe it delegates to, so a
+//! delegate only uses what the user set up. Recipes a person runs or schedules aren't limited.
 
 use oi_kit_agent::extension::ExtensionConfig as TransportConfig;
 
@@ -20,7 +19,7 @@ pub(crate) fn restrict_recipe(
     }
     use_enabled(recipe, enabled).map_err(|reason| {
         format!(
-            "recipe '{}' can't be delegated to or scheduled while {SANDBOX_COMMAND_KEY} is set: \
+            "recipe '{}' can't be delegated to while {SANDBOX_COMMAND_KEY} is set: \
              {reason}",
             recipe.title
         )
@@ -92,8 +91,8 @@ fn available_tools(config: &mut ExtensionConfig) -> &mut Vec<String> {
     }
 }
 
-/// An agent such as `claude-acp` runs its own commands, so neither the model nor a recipe can
-/// switch to one that isn't among those the user `chose`.
+/// An agent such as `claude-acp` runs its own commands, so a delegate can't switch to one that
+/// isn't among those the user `chose`.
 pub(crate) async fn provider_refusal(name: &str, chose: &[Option<String>]) -> Option<String> {
     if !requested() || chose.iter().flatten().any(|chosen| chosen == name) {
         return None;
@@ -101,7 +100,7 @@ pub(crate) async fn provider_refusal(name: &str, chose: &[Option<String>]) -> Op
     let entry = crate::providers::get_from_registry(name).await.ok()?;
     entry.runs_own_tool_loop().then(|| {
         format!(
-            "provider '{name}' can't be selected by a delegate or a recipe while \
+            "provider '{name}' can't be selected for a delegate while \
              {SANDBOX_COMMAND_KEY} is set: it runs its own commands outside the sandbox"
         )
     })
