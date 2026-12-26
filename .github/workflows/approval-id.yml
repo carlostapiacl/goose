@@ -44,6 +44,7 @@ jobs:
           cargo test --locked --no-fail-fast -p goose --lib -- agent_reply tool_confirmation gateway requests_that_share a_new_turn_waits acp_agent
           cargo test --locked -p oi-kit-acp --features test-support
           cargo test --locked -p oi-kit-provider-types saved_confirmation
+          cargo test --locked -p goose --test acp_server_test -- test_late_permission_answer
       - name: fmt and clippy
         if: matrix.part == 'lint'
         run: |
@@ -53,12 +54,19 @@ jobs:
         if: matrix.part == 'suite' && !endsWith(github.ref, 'anulado')
         working-directory: crates
         run: cargo test --locked --no-fail-fast
-      - name: Without the agent check, its test fails
+      - name: Without each check, its test fails
         if: matrix.part == 'without-fix'
         run: |
+          fails() {  # <message that must be in the output> <cargo test args>
+            message=$1; shift
+            git diff --quiet && exit 1
+            if cargo test --locked -p goose "$@" > r.log 2>&1; then cat r.log; exit 1; fi
+            grep -E 'panicked|test result|^error' r.log
+            grep -q 'test result: FAILED' r.log
+            grep -qF "$message" r.log || { cat r.log; exit 1; }
+            git checkout -q crates
+          }
           sed -i 's/|request| request.approval_id == approval_id/|request| request.approval_id == approval_id || true/' crates/oi-kit-acp/src/client/agent.rs
-          git diff --quiet && exit 1
-          if cargo test --locked -p goose --lib -- a_late_answer_is_not_applied > r.log 2>&1; then cat r.log; exit 1; fi
-          grep -E 'panicked|test result|^error' r.log
-          grep -q 'test result: FAILED' r.log
-          grep -q 'assertion failed: harness' r.log
+          fails 'assertion failed: harness' --lib -- a_late_answer_is_not_applied
+          sed -i 's/(request_id.to_string(), approval_id.map(str::to_string))/(request_id.to_string(), approval_id.map(|_| String::new()))/' crates/goose/src/agents/tool_confirmation_coordinator.rs
+          fails 'the answer to the first request approved the second' --test acp_server_test -- test_late_permission_answer
