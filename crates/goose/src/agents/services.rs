@@ -876,7 +876,11 @@ impl StateMachineServices {
                 Some(approval_id) => {
                     agent
                         .agent
+<<<<<<< HEAD
                         .answer_permission_request(request_id, approval_id, permission)
+=======
+                        .answer_permission(request_id, approval_id, permission)
+>>>>>>> merge/approval-11739
                         .await
                 }
                 None => false,
