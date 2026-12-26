@@ -91,8 +91,7 @@ impl ScheduleTool {
             return Err(ErrorData::new(
                 ErrorCode::INVALID_REQUEST,
                 format!(
-                    "'{action}' isn't available while {} is set: ask the user to do it with \
-                     `goose schedule`",
+                    "'{action}' isn't available while {} is set: ask the user to do it",
                     crate::sandbox::SANDBOX_COMMAND_KEY
                 ),
                 None,

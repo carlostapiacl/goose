@@ -398,7 +398,7 @@ The launcher gets them as arguments, where `{readonly:--deny-write}` becomes `--
 
 A sandbox also limits what the model can start through goose:
 
-- **Scheduled recipes:** it can't create, run or unpause one. You still can, with `goose schedule`. Those run as you wrote them, so keep the recipe and the files it includes outside the project.
+- **Scheduled recipes:** it can't create, run or unpause one. You still can. Those run as you wrote them, so keep the recipe and the files it includes outside the project.
 - **Delegates:** they work in the session's directory, not in one the model picks. A recipe it delegates to can't have `retry` and only uses extensions enabled in the session, with your configuration of them. A delegate can't switch to a provider that runs its own commands (such as `claude-acp`) unless it's the one you use.
 
 Recipes you run with `goose run` are not limited.
