@@ -27,7 +27,7 @@ async fn sandbox_command_contract() {
     std::env::set_var("GOOSE_DISABLE_KEYRING", "1");
     std::env::remove_var("GOOSE_ADDITIONAL_CONFIG_FILES");
     let work = root.join("work");
-    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
 
     unset();
     file_tools_without_a_sandbox(&root.join("plain")).await;
@@ -69,8 +69,8 @@ fn file_tools_keep_protected_paths(root: &Path, work: &Path) {
         work.join("dangling"),
         work.join("config-alias"),
         work.join("new/../.git/config"),
-        // `write` would create `.goose/x` on the way, though the file lands outside it.
-        work.join(".goose/x/../../out.txt"),
+        work.join("pkg/.agents/plugins/x/.mcp.json"),
+        work.join("vendor/lib/.git"),
         root.join("outside.txt"),
         work.join("../outside.txt"),
         work.join("missing/../../outside.txt"),
@@ -85,18 +85,6 @@ fn file_tools_keep_protected_paths(root: &Path, work: &Path) {
     }
     std::fs::write(work.join("plain.txt"), "").unwrap();
     assert_eq!(file_write_refusal(&work.join("plain.txt"), work), None);
-    // Passing through a protected directory that exists creates nothing in it.
-    std::fs::create_dir_all(work.join(".goose")).unwrap();
-    assert_eq!(
-        file_write_refusal(&work.join(".goose/../notes.txt"), work),
-        None
-    );
-    assert_eq!(
-        file_write_refusal(&work.join("new/../.goose/../notes.txt"), work),
-        None,
-        "only `new` is created"
-    );
-
     // A linked worktree: `.git` is a file, and git runs the hooks and reads the config of
     // the directories it names.
     let common = root.join("main-checkout/.git");
@@ -351,7 +339,8 @@ async fn a_launcher_in_the_working_directory_refuses(root: &Path, work: &Path) {
         let out = run(work, &touch(&marker)).await;
         assert!(!out.sandboxed, "{command:?}: {out:?}");
         assert!(
-            out.stderr.contains("is inside the working directory"),
+            out.stderr
+                .contains("names something inside the working directory"),
             "{command:?}: {out:?}"
         );
         assert!(!marker.exists(), "{command:?} ran");

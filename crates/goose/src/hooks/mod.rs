@@ -431,9 +431,6 @@ pub struct HookManager {
 impl HookManager {
     /// Build a manager by scanning all enabled plugins for `hooks/hooks.json`.
     pub fn load(project_root: Option<&Path>) -> Self {
-        if let Some(root) = project_root {
-            crate::sandbox::note_start_dir(root);
-        }
         let plugins = discover_enabled_plugins(project_root);
         Self::from_plugins(plugins)
     }
