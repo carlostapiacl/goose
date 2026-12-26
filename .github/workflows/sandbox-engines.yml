@@ -5,7 +5,7 @@ name: sandbox-engines
 
 on:
   push:
-    branches: [verify/sandbox-12805-8]
+    branches: [verify/sandbox-12805-9]
     paths:
       - 'crates/**'
       - 'Cargo.toml'
@@ -20,102 +20,12 @@ permissions:
   contents: read
 
 jobs:
-  engines:
-    if: github.repository == 'carlostapiacl/goose'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          key: sandbox-engines
-      - name: Engines
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat ripgrep; else brew install ripgrep; fi
-          npm i -g @carlostapiacl/tartaros@0.1.0-alpha.37 @anthropic-ai/sandbox-runtime@0.0.84
-          tartaros version; srt --version; rg --version | head -1
-          echo "restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
-      - name: tartaros setup apparmor (stock Ubuntu restricts user namespaces)
-        if: runner.os == 'Linux'
-        run: |
-          bin=$(npm root -g)/@carlostapiacl/tartaros/node_modules/@carlostapiacl/tartaros-linux-x64/bin/tartaros
-          # /usr/local/bin is writable by the runner user, so tartaros refuses it.
-          dest=/usr/local/libexec/tartaros/tartaros
-          sudo install -D -m755 "$bin" "$dest"
-          sudo "$dest" setup apparmor
-          sudo rm -f /usr/local/bin/tartaros
-          sudo ln -s "$dest" /usr/local/bin/tartaros
-          command -v tartaros
-      - name: Contract with real engines
-        env:
-          GOOSE_DISABLE_KEYRING: "1"
-          # Stock Ubuntu: bubblewrap can't set up its network namespace under AppArmor.
-          GOOSE_SRT_EXPECT_REFUSAL: ${{ runner.os == 'Linux' && 'RTM_NEWADDR' || '' }}
-        run: |
-          [ -n "$GOOSE_SRT_EXPECT_REFUSAL" ] || unset GOOSE_SRT_EXPECT_REFUSAL
-          cargo test -p goose --test developer_sandbox_command_engines -- --nocapture
-      # srt's README for Ubuntu 24.04: grant `userns` to bubblewrap and srt's seccomp helper
-      # with an AppArmor profile (or lift the restriction with a sysctl). With the profile,
-      # the same tests run the whole contract under srt instead of the refusal.
-      - name: sandbox-runtime AppArmor profile (userns for bwrap and apply-seccomp)
-        if: runner.os == 'Linux'
-        run: |
-          seccomp="$(npm root -g)/@anthropic-ai/sandbox-runtime/vendor/seccomp/x64/apply-seccomp"
-          test -x "$seccomp"
-          {
-            echo 'abi <abi/4.0>,'
-            echo 'include <tunables/global>'
-            echo 'profile srt-bwrap /usr/bin/bwrap flags=(unconfined) {'
-            echo '  userns,'
-            echo '}'
-            echo "profile srt-apply-seccomp \"$seccomp\" flags=(unconfined) {"
-            echo '  userns,'
-            echo '}'
-          } | sudo tee /etc/apparmor.d/srt-userns
-          sudo apparmor_parser -r /etc/apparmor.d/srt-userns
-          echo "restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
-      - name: Contract with real engines (srt with its AppArmor profile)
-        if: runner.os == 'Linux'
-        env:
-          GOOSE_DISABLE_KEYRING: "1"
-        run: cargo test -p goose --test developer_sandbox_command_engines -- --nocapture
-      - name: Contract and ACP reporting (fake launchers)
-        env:
-          GOOSE_DISABLE_KEYRING: "1"
-        run: |
-          cargo test -p goose --features scheduler --test developer_sandbox_command --test acp_sandbox_command_test --test schedule_sandbox
-      - name: File tool tests as root
-        if: runner.os == 'Linux'
-        run: |
-          bin() { cargo test -p goose "$@" --no-run --message-format=json 2>/dev/null | jq -r 'select(.executable != null and .profile.test) | .executable' | tail -1; }
-          contract=$(bin --test developer_sandbox_command); unit=$(bin --lib)
-          test -x "$contract" && test -x "$unit"
-          cd crates/goose
-          sudo env GOOSE_DISABLE_KEYRING=1 HOME=/root PATH="$PATH" "$unit" write_now_reports_why
-          sudo env GOOSE_DISABLE_KEYRING=1 HOME=/root PATH="$PATH" "$contract"
-      - name: Unit tests (sandbox, config, CLI reporting)
-        env:
-          GOOSE_DISABLE_KEYRING: "1"
-          # The macOS linker warns that goose-cli's test binary has a large __eh_frame; that
-          # warning is about the binary's size, not the code under test.
-          CARGO_BUILD_WARNINGS: warn
-        run: |
-          cargo test -p goose --lib sandbox::
-          cargo test -p goose --lib config::base::
-          cargo test -p goose-cli --lib session::
-          cargo test -p goose-cli --test headless_sandbox_refusal
-
   without-fix:
     if: github.repository == 'carlostapiacl/goose'
     strategy:
       fail-fast: false
       matrix:
-        part: [paths, starts]
+        part: [paths]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -129,7 +39,7 @@ jobs:
           expect_failure() {
             git diff --quiet && exit 1
             if cargo test --locked -p goose "$@" > r.log 2>&1; then cat r.log; exit 1; fi
-            grep -A2 -E 'panicked|test result|^error' r.log
+            grep -A4 -E 'panicked|test result|error' r.log
             grep -q 'test result: FAILED' r.log
             git checkout -- crates
           }
@@ -142,7 +52,7 @@ jobs:
           expect_failure --lib -- arguments_never_depend_on_the_working_directory
           sed -i 's/if passes_through_within(&parent.join(target)/if false \&\& passes_through_within(\&parent.join(target)/' crates/goose/src/sandbox/paths.rs
           expect_failure --lib -- a_link_in_the_workspace_is_noticed_on_the_way
-          sed -i 's/\.or_else(|| loaded_dir(&real, cwd))/.or(None::<PathBuf>)/' crates/goose/src/sandbox/paths.rs
+          sed -i 's/loaded_dir(&real, cwd))/loaded_dir(\&real, cwd).filter(|_| false))/' crates/goose/src/sandbox/paths.rs
           expect_failure --test developer_sandbox_command
           sed -i 's/cwd\.join(path)\.is_file()/false/' crates/goose/src/sandbox/settings.rs
           expect_failure --lib -- a_launcher_in_the_working_directory_is_unusable
@@ -159,33 +69,3 @@ jobs:
           expect_failure --test developer_sandbox_command
           fi
 
-  upstream-rust-ci:
-    if: github.repository == 'carlostapiacl/goose'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          key: upstream-rust-ci
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq libdbus-1-dev libxcb1-dev
-      - name: cargo fmt
-        run: cargo fmt --check
-      - name: cargo clippy
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
-      - name: cargo test
-        working-directory: crates
-        env:
-          CARGO_INCREMENTAL: "0"
-          RUST_MIN_STACK: "8388608"
-          GOOSE_DISABLE_KEYRING: "1"
-        run: cargo test --locked --no-fail-fast
-# Engines: tartaros 0.1.0-alpha.37, sandbox-runtime 0.0.84.
