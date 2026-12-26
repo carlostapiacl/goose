@@ -816,6 +816,9 @@ impl SummonClient {
         working_dir: &Path,
         arguments: Option<JsonObject>,
     ) -> Result<CallToolResult, String> {
+        if let Some(refusal) = crate::sandbox::start_refusal("delegate") {
+            return Err(refusal);
+        }
         let params: DelegateParams = arguments
             .map(|args| serde_json::from_value(serde_json::Value::Object(args)))
             .transpose()
@@ -1248,15 +1251,7 @@ impl SummonClient {
         }
 
         let effective_working_dir = match &params.working_dir {
-            Some(dir) => {
-                let dir = resolve_working_dir(&session.working_dir, dir)?;
-                if let Some(refusal) =
-                    crate::sandbox::delegate_dir_refusal(&dir, &session.working_dir)
-                {
-                    anyhow::bail!(refusal);
-                }
-                dir
-            }
+            Some(dir) => resolve_working_dir(&session.working_dir, dir)?,
             None => session.working_dir.clone(),
         };
 
@@ -1396,7 +1391,7 @@ impl PlatformExtension for SummonClient {
 
         let mut tools = vec![self.create_load_tool()];
 
-        if !is_subagent {
+        if !is_subagent && !crate::sandbox::requested() {
             tools.push(self.create_delegate_tool());
         }
 
@@ -1444,6 +1439,9 @@ impl PlatformExtension for SummonClient {
     }
 
     async fn get_instructions(&self, session_id: &str, working_dir: &Path) -> Option<String> {
+        if crate::sandbox::requested() {
+            return None;
+        }
         let sources = self.get_sources(session_id, working_dir).await;
         let instructions = build_subagent_instructions(&sources);
         (!instructions.is_empty()).then_some(instructions)

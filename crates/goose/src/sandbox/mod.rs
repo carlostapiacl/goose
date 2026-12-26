@@ -14,7 +14,6 @@ use std::path::Path;
 
 pub use confinement::{Confinement, SandboxMode};
 pub(crate) use launcher::Launcher;
-pub(crate) use paths::delegate_dir_refusal;
 pub use paths::file_write_refusal;
 pub(crate) use settings::requested;
 
@@ -30,6 +29,17 @@ const SANDBOX_READONLY_ENV: &str = "GOOSE_SANDBOX_READONLY";
 const CWD_PLACEHOLDER: &str = "{cwd}";
 const READONLY_PLACEHOLDER: &str = "{readonly}";
 const READONLY_FLAG_PLACEHOLDER: (&str, &str) = ("{readonly:", "}");
+
+/// Delegates, scheduled recipes and extensions start programs outside the launcher, so with a
+/// sandbox set the model can't start any of them. `what` names the tool or action.
+pub(crate) fn start_refusal(what: &str) -> Option<String> {
+    requested().then(|| {
+        format!(
+            "{what} isn't available while {SANDBOX_COMMAND_KEY} is set: it can start programs \
+             outside the sandbox"
+        )
+    })
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum Plan {

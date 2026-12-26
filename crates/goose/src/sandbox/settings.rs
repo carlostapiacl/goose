@@ -128,8 +128,8 @@ fn check_program_path(key: &str, program: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A path that depends on the working directory would be another file for a delegate, which can
-/// work in a subdirectory its parent wrote.
+/// A path that depends on the working directory is another file in each session, and below it one
+/// a command could change.
 fn check_arguments(key: &str, argv: Vec<String>) -> Result<Vec<String>, String> {
     let relative = |arg: &str| {
         Path::new(argument_value(arg))

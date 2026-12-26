@@ -44,6 +44,7 @@ use crate::conversation::message::{ActionRequiredData, Message, MessageContent};
 use crate::permission::permission_inspector::PermissionInspector;
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::{PermissionRouting, Provider};
+use crate::providers::codex::CODEX_PROVIDER_NAME;
 use crate::sandbox::Confinement;
 use crate::scheduler_trait::SchedulerTrait;
 use crate::security::adversary_inspector::AdversaryInspector;
@@ -484,7 +485,9 @@ impl StateMachineServices {
     pub async fn confinement(&self, session_id: &str) -> Result<Confinement> {
         let session = self.session_manager.get_session(session_id, false).await?;
         let confinement = shell_confinement(Some(&session.working_dir)).await;
-        Ok(if self.provider_runs_tool_loop(&session).await {
+        // The deprecated Codex CLI provider runs its own tools too, but doesn't declare it.
+        let codex = provider_name_for(&session).is_ok_and(|name| name == CODEX_PROVIDER_NAME);
+        Ok(if codex || self.provider_runs_tool_loop(&session).await {
             confinement.unused()
         } else {
             confinement
