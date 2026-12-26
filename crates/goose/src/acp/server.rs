@@ -13,7 +13,6 @@ use crate::acp::PermissionDecision;
 use crate::agents::extension::{Envs, PLATFORM_EXTENSIONS};
 use crate::agents::extension_config::hold_client_secret;
 use crate::agents::extension_manager::client_context;
-use crate::agents::platform_extensions::developer::shell::shell_confinement;
 use crate::agents::provider_manager::Backend;
 use crate::agents::state_machine::{
     has_unapplied_tool_confirmation_response, pending_tool_confirmations,

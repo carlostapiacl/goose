@@ -8,7 +8,9 @@ use agent_client_protocol::schema::v1::{
     ForkSessionRequest, LoadSessionRequest, Meta, NewSessionRequest, SessionId,
 };
 use common_tests::fixtures::server::AcpServerConnection;
-use common_tests::fixtures::{run_test, Connection, OpenAiFixture, TestConnectionConfig};
+use common_tests::fixtures::{
+    run_test, start_test_acp_server, Connection, OpenAiFixture, TestConnectionConfig,
+};
 use goose::config::GooseMode;
 use goose::session::{Session, SessionManager, SessionType};
 use std::os::unix::fs::PermissionsExt;
@@ -198,6 +200,99 @@ fn a_broken_sandbox_opens_the_session_and_says_why() {
             .await
             .unwrap();
         refused(loaded.meta.as_ref());
+    });
+}
+
+/// An ACP agent runs its own commands, so the launcher confines nothing in its session. That
+/// doesn't close the session either.
+#[test]
+fn a_session_on_an_acp_agent_is_not_reported_as_confined() {
+    use agent_client_protocol::schema::v1::InitializeRequest;
+    use agent_client_protocol::schema::ProtocolVersion;
+    use agent_client_protocol::{Agent, ByteStreams, Client, ConnectionTo};
+    use goose::acp::{AgentConfig, AgentSession, ACP_CURRENT_MODEL};
+    use goose::agents::provider_manager::Backend;
+    use oi_kit_acp::client::{testing::MockAgent, AcpAgent};
+    use std::sync::Arc;
+
+    run_test(async {
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let session_manager = SessionManager::new(data_root.path().to_path_buf());
+        let session_id = stored_session(&session_manager, cwd.path()).await.id;
+        let _launcher = Launcher::set(bin.path(), "pass-sandbox", "exec \"$@\"");
+        let openai = OpenAiFixture::new(vec![], AcpServerConnection::expected_session_id()).await;
+        let server = start_test_acp_server(
+            openai.uri(),
+            &["developer".to_string()],
+            data_root.path(),
+            GooseMode::default(),
+            None,
+            goose_test_support::TEST_MODEL,
+            true,
+        )
+        .await;
+        let (_mock, outgoing, incoming) = MockAgent::default().start();
+        let agent = AgentSession::open(
+            "claude-acp".to_string(),
+            GooseMode::default(),
+            AgentConfig {
+                command: Default::default(),
+                args: vec![],
+                env_remove: vec![],
+                work_dir: cwd.path().to_path_buf(),
+                mcp_servers: vec![],
+                session_config_options: vec![],
+                model_config_option_id: None,
+                mode_mapping: Default::default(),
+            },
+            AcpAgent::connect_with_streams(outgoing, incoming)
+                .await
+                .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let services = &server.services;
+        services
+            .providers
+            .set_backend(&session_id, Backend::Agent(Arc::new(agent)))
+            .await;
+        services
+            .switch_provider(
+                &session_id,
+                "claude-acp",
+                oi_kit_providers::model::ModelConfig::new(ACP_CURRENT_MODEL),
+            )
+            .await
+            .unwrap();
+
+        let (transport, _server_task) = server.serve_client().await;
+        let (outgoing, incoming) = transport.into_parts();
+        let load = LoadSessionRequest::new(SessionId::new(session_id), cwd.path());
+        let loaded = Client
+            .builder()
+            .connect_with(
+                ByteStreams::new(outgoing, incoming),
+                async move |cx: ConnectionTo<Agent>| {
+                    cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    cx.send_request(load).block_task().await
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            confinement(loaded.meta.as_ref()),
+            serde_json::json!({
+                "mode": "off",
+                "active": false,
+                "covers": [],
+                "reason": "this session's provider runs its own tools, outside the launcher",
+            })
+        );
     });
 }
 

@@ -96,6 +96,20 @@ impl Confinement {
         }
     }
 
+    /// For a session whose agent or CLI provider runs its own tools: goose's shell isn't used,
+    /// so the launcher confines nothing there.
+    pub(crate) fn unused(self) -> Self {
+        if self.mode == SandboxMode::Off {
+            return self;
+        }
+        Self {
+            reason: Some(
+                "this session's provider runs its own tools, outside the launcher".to_string(),
+            ),
+            ..Self::off()
+        }
+    }
+
     /// A sandbox was asked for and cannot be provided: callers must not run anything.
     pub fn is_refused(&self) -> bool {
         self.mode == SandboxMode::External && !self.active
@@ -157,6 +171,11 @@ mod tests {
                 "off (could not parse /c/config.yaml; a GOOSE_SANDBOX_COMMAND set there is not applied)",
             ),
             (Confinement::off(), "off"),
+            (Confinement::off().unused(), "off"),
+            (
+                Confinement::active(None, vec!["shell"], vec![]).unused(),
+                "off (this session's provider runs its own tools, outside the launcher)",
+            ),
         ];
         for (confinement, expected) in cases {
             assert_eq!(confinement.summary(), expected, "{confinement:?}");

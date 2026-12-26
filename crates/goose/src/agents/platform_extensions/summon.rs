@@ -246,7 +246,6 @@ fn scan_agents_from_dir(
 }
 
 pub fn discover_filesystem_sources(working_dir: &Path) -> Vec<SourceEntry> {
-    crate::sandbox::note_loader_root(working_dir);
     let mut sources: Vec<SourceEntry> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let SourceDirs {
@@ -1256,6 +1255,7 @@ impl SummonClient {
                 {
                     anyhow::bail!(refusal);
                 }
+                crate::sandbox::note_delegate(&dir, &session.working_dir);
                 dir
             }
             None => session.working_dir.clone(),

@@ -173,19 +173,6 @@ fn refusal_output(output_format: &str, confinement: &Confinement) -> Option<Stri
     }
 }
 
-/// The shell tool runs in the session's directory, which a resume can leave different from
-/// the process's.
-pub(super) async fn session_confinement(
-    services: &StateMachineServices,
-    session_id: &str,
-) -> Result<Confinement> {
-    let session = services
-        .session_manager
-        .get_session(session_id, false)
-        .await?;
-    Ok(shell_confinement(Some(&session.working_dir)).await)
-}
-
 #[derive(Serialize, Debug)]
 struct JsonOutput {
     messages: Vec<Message>,
@@ -417,7 +404,7 @@ impl CliSession {
     }
 
     async fn confinement(&self) -> Confinement {
-        match session_confinement(&self.services, &self.session_id).await {
+        match self.services.confinement(&self.session_id).await {
             Ok(confinement) => confinement,
             Err(_) => shell_confinement(None).await,
         }
@@ -3647,6 +3634,14 @@ mod tests {
             .await
             .unwrap();
         let mut session = cli_session(services.clone(), session_id.clone(), None, false).await;
+        {
+            let _guard =
+                env_lock::lock_env([("GOOSE_SANDBOX_COMMAND", Some(r#"["/usr/bin/env"]"#))]);
+            assert_eq!(
+                session.confinement().await.summary(),
+                "off (this session's provider runs its own tools, outside the launcher)"
+            );
+        }
         let mut editor = session.create_editor().unwrap();
         let state_dir = tempfile::tempdir().unwrap();
         let history = HistoryManager {
