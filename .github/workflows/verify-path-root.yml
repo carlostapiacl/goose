@@ -25,7 +25,8 @@ jobs:
       fail-fast: false
       matrix:
         code: [main, fix]
-        shard: [1, 2, 3, 4]
+        disk: [busy, slow-sync]
+        shard: [1, 2]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -33,42 +34,38 @@ jobs:
         with:
           fetch-depth: 0
       - if: matrix.code == 'main'
+        run: git checkout 250d77def390b48065d22aa8841e1404361b69d8 -- crates
+      - name: Stand in for a slow sync_all
+        if: matrix.disk == 'slow-sync'
         run: |
-          git checkout 250d77def390b48065d22aa8841e1404361b69d8 -- crates
-          git diff --stat HEAD -- crates
+          f=crates/goose/src/providers/private_file.rs
+          sed -i '0,/    temporary.as_file().sync_all()?;/s//    temporary.as_file().sync_all()?;\n    std::thread::sleep(std::time::Duration::from_millis(50));/' $f
+          git diff HEAD -- $f
+          grep -q 'from_millis(50)' $f
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libxcb1-dev
-      - run: cargo test --locked -p goose --lib --no-run
-      - name: Repeat the whole goose library suite
+      - run: cargo test --locked --workspace --lib --no-run
+      - name: Repeat the acp tests
         run: |
           set +e
-          bin=$(cargo test --locked -p goose --lib --no-run --message-format=json 2>/dev/null \
+          bin=$(cargo test --locked --workspace --lib --no-run --message-format=json 2>/dev/null \
             | jq -r 'select(.executable != null and .target.name == "goose") | .executable' | tail -1)
           test -x "$bin" || exit 1
           cd crates/goose
-          failed=0; runs=0; end=$((SECONDS + 1000))
+          if [ "${{ matrix.disk }}" = busy ]; then
+            for i in 1 2 3; do
+              (while :; do dd if=/dev/zero of=/tmp/load$i bs=1M count=400 conv=fsync 2>/dev/null; done) &
+            done
+          fi
+          failed=0; runs=0; end=$((SECONDS + 720))
           while [ $SECONDS -lt $end ]; do
             runs=$((runs + 1))
-            timeout 300 "$bin" > run.log 2>&1; code=$?
+            timeout 300 "$bin" acp:: > run.log 2>&1; code=$?
             [ $code -eq 0 ] && continue
             failed=$((failed + 1))
-            echo "--- run $runs exit $code"
-            grep -E '^test .* FAILED$' run.log | tee -a failures.log
+            grep -E '^test .* FAILED$' run.log
             grep -A1 'panicked at' run.log
           done
-          echo "RESULT ${{ matrix.code }} shard ${{ matrix.shard }}: $failed of $runs runs failed"
-          sort failures.log 2>/dev/null | uniq -c
+          echo "RESULT ${{ matrix.code }} ${{ matrix.disk }} ${{ matrix.shard }}: $failed of $runs runs failed"
+          kill $(jobs -p) 2>/dev/null
           exit 0
-
-  lint:
-    if: github.repository == 'carlostapiacl/goose'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          components: clippy, rustfmt
-      - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libxcb1-dev
-      - run: cargo fmt --check
-      - run: cargo clippy --locked -p goose --all-targets -- -D warnings
