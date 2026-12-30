@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - verify/sandbox-launcher-path-root
   pull_request:
     branches:
       - main
