@@ -1,0 +1,71 @@
+# Verification on this fork only. Not part of any upstream PR.
+name: verify-path-root
+
+on:
+  push:
+    branches: [verify/test-path-root-lock]
+    paths: ['.github/workflows/verify-path-root.yml']
+
+concurrency:
+  group: verify-path-root-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GOOSE_DISABLE_KEYRING: "1"
+  RUST_MIN_STACK: "8388608"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  repeat:
+    if: github.repository == 'carlostapiacl/goose'
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [main, fix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 3
+      - if: matrix.code == 'main'
+        run: |
+          git checkout HEAD~2 -- crates
+          git diff --stat HEAD -- crates
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libxcb1-dev
+      - run: cargo test --locked -p goose --lib --no-run
+      - name: Repeat the tests that set GOOSE_PATH_ROOT
+        run: |
+          bin=$(cargo test --locked -p goose --lib --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.executable != null and .target.name == "goose") | .executable' | tail -1)
+          cd crates/goose
+          failed=0; runs=0; end=$((SECONDS + 480))
+          while [ $runs -lt 500 ] && [ $SECONDS -lt $end ]; do
+            runs=$((runs + 1))
+            timeout 120 "$bin" acp::response_builder:: acp::server::apps:: goose_apps::cache:: hints::load_hints:: \
+              > run.log 2>&1 && continue
+            failed=$((failed + 1))
+            grep -E '^test .* FAILED$|panicked at' run.log >> failures.log || tail -5 run.log >> failures.log
+            [ $failed -eq 1 ] && cat run.log
+          done
+          echo "RESULT ${{ matrix.code }}: $failed of $runs runs failed"
+          grep -hE '^test .* FAILED$' failures.log 2>/dev/null | sort | uniq -c || true
+          if [ "${{ matrix.code }}" = fix ]; then [ $failed -eq 0 ]; fi
+
+  whole-lib:
+    if: github.repository == 'carlostapiacl/goose'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: clippy, rustfmt
+      - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libxcb1-dev
+      - run: cargo fmt --check
+      - run: cargo test --locked -p goose --lib
+      - run: cargo clippy --locked -p goose --all-targets -- -D warnings
