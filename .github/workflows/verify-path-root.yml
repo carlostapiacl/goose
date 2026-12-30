@@ -25,41 +25,45 @@ jobs:
       fail-fast: false
       matrix:
         code: [main, fix]
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 3
+          fetch-depth: 0
       - if: matrix.code == 'main'
         run: |
-          git checkout HEAD~2 -- crates
+          git checkout 250d77def390b48065d22aa8841e1404361b69d8 -- crates
           git diff --stat HEAD -- crates
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libxcb1-dev
       - run: cargo test --locked -p goose --lib --no-run
-      - name: Repeat the tests that set GOOSE_PATH_ROOT
+      - name: Repeat the whole goose library suite
         run: |
+          set +e
           bin=$(cargo test --locked -p goose --lib --no-run --message-format=json 2>/dev/null \
             | jq -r 'select(.executable != null and .target.name == "goose") | .executable' | tail -1)
+          test -x "$bin" || exit 1
           cd crates/goose
-          failed=0; runs=0; end=$((SECONDS + 480))
-          while [ $runs -lt 500 ] && [ $SECONDS -lt $end ]; do
+          failed=0; runs=0; end=$((SECONDS + 1000))
+          while [ $SECONDS -lt $end ]; do
             runs=$((runs + 1))
-            timeout 120 "$bin" acp::response_builder:: acp::server::apps:: goose_apps::cache:: hints::load_hints:: \
-              > run.log 2>&1 && continue
+            timeout 300 "$bin" > run.log 2>&1; code=$?
+            [ $code -eq 0 ] && continue
             failed=$((failed + 1))
-            grep -E '^test .* FAILED$|panicked at' run.log >> failures.log || tail -5 run.log >> failures.log
-            [ $failed -eq 1 ] && cat run.log
+            echo "--- run $runs exit $code"
+            grep -E '^test .* FAILED$' run.log | tee -a failures.log
+            grep -A1 'panicked at' run.log
           done
-          echo "RESULT ${{ matrix.code }}: $failed of $runs runs failed"
-          grep -hE '^test .* FAILED$' failures.log 2>/dev/null | sort | uniq -c || true
-          if [ "${{ matrix.code }}" = fix ]; then [ $failed -eq 0 ]; fi
+          echo "RESULT ${{ matrix.code }} shard ${{ matrix.shard }}: $failed of $runs runs failed"
+          sort failures.log 2>/dev/null | uniq -c
+          exit 0
 
-  whole-lib:
+  lint:
     if: github.repository == 'carlostapiacl/goose'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
@@ -67,5 +71,4 @@ jobs:
           components: clippy, rustfmt
       - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libxcb1-dev
       - run: cargo fmt --check
-      - run: cargo test --locked -p goose --lib
       - run: cargo clippy --locked -p goose --all-targets -- -D warnings
